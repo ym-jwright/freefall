@@ -1,8 +1,10 @@
 # Freefall for Windows
 
 The Windows client: the shared Rust core (`../core`) plus real Windows
-backends. One binary, `freefall-windows`, talks to the brain over the loopback
-WebSocket like the macOS app does.
+backends. One binary, `freefall-windows`, talks to the brain over a `ws://`
+WebSocket on this machine or the local network (loopback, or a private /
+link-local address). Public addresses are refused; `wss://` is not
+implemented. The default URL is still `ws://127.0.0.1:8765/v1/session`.
 
 ```
 freefall-windows [--brain ws://127.0.0.1:8765/v1/session] [--text "..."] [--listen]

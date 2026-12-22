@@ -381,6 +381,26 @@ Tools:
 
 Run `freefall serve` with the app connected and the MCP server drives the app through the same brain. With no app connected, it captures the screen itself and runs in dry-run only.
 
+### Hermes (as a tool)
+
+Hermes can use Freefall as a computer-use tool: a Linux brain, `freefall mcp` over stdio, and a Windows or Linux client kept open with `--listen`. Generic install, config and security notes: [docs/HERMES.md](docs/HERMES.md). Register the bridge in Hermes (`~/.hermes/config.yaml`); use the absolute path of this checkout's venv binary:
+
+```yaml
+mcp_servers:
+  freefall:
+    command: /path/to/venv/bin/freefall
+    args: [mcp]
+    env:
+      FREEFALL_PORT: "8765"
+```
+
+Keep a desktop session open for MCP (replace `HOST`, `APP` and `EXE`):
+
+```text
+freefall-windows --listen --mode background --private EXE --brain ws://HOST:8765/v1/session --yes
+freefall-linux   --listen --mode background --private APP --brain ws://HOST:8765/v1/session --yes
+```
+
 ## Use any model
 
 | Provider string | Uses |
