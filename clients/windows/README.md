@@ -5,10 +5,16 @@ backends. One binary, `freefall-windows`, talks to the brain over the loopback
 WebSocket like the macOS app does.
 
 ```
-freefall-windows [--brain ws://127.0.0.1:8765/v1/session] [--text "..."]
+freefall-windows [--brain ws://127.0.0.1:8765/v1/session] [--text "..."] [--listen]
                  [--mode dry-run|background|guide] [--private APP] [--seconds N]
 freefall-windows --fake ...      # fake backends, any OS: nothing captured or touched
 ```
+
+`--listen` connects, sends the first frame, and stays connected without
+submitting a task: frames go out about every second so `freefall mcp` can
+observe and act on this session. Esc twice stops it. `--seconds N` ends it
+after N seconds; without `--seconds` there is no time limit. `--text` with
+`--listen` is refused.
 
 Dry-run is the default. Full screen is the default capture scope; `--private
 APP` (the executable name, e.g. `notepad`) binds the session to the topmost
@@ -28,10 +34,13 @@ them before sharing that list.
 Esc twice stops everything.
 
 Command results and replies go to stdout. The exit status is 0 when the task
-is done, when you stopped it with Esc twice, or when there was no `--text`
-(a connection check); 1 when the brain stopped the task, `--seconds` ran out
-first or the run failed (no brain, for one), with the reason on stderr; 2 for bad arguments, including a blank
-`--text`. The Linux client (`freefall-linux`) shares this runner.
+is done, when you stopped it with Esc twice, when `--listen` ended (Esc
+twice, the brain closed, or `--seconds` elapsed), or when there was no
+`--text` and no `--listen` (a connection check); 1 when the brain stopped
+the task, `--seconds` ran out first on a `--text` run, or the run failed (no
+brain, for one), with the reason on stderr; 2 for bad arguments, including a
+blank `--text` or `--text` with `--listen`. The Linux client (`freefall-linux`)
+shares this runner.
 
 If every build script fails on Windows with `LNK1104: cannot open file
 ...build_script_build-*.exe`, the checkout path is too long: files under

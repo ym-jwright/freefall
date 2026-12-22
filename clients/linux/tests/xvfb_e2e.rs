@@ -223,6 +223,8 @@ fn xvfb_end_to_end() {
             private: Some("freefall-fixture".into()),
             fake: false,
             seconds: 20,
+            seconds_given: true,
+            listen: false,
             yes: false,
         };
         assert!(real.monitor.is_some(), "the XInput2 monitor started");

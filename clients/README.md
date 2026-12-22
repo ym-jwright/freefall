@@ -39,9 +39,16 @@ headless binaries refuse it).
 ## Linux client
 
 ```
-freefall-linux [--brain URL] [--text TEXT] [--mode dry-run|background|guide] [--private NAME|pid:N]
-               [--max-width N]
+freefall-linux [--brain URL] [--text TEXT] [--listen] [--mode dry-run|background|guide] [--private NAME|pid:N]
+               [--seconds N] [--max-width N]
 ```
+
+`--listen` connects like a run with `--text`, sends the first frame, then stays
+connected: frames keep going out about every second, brain commands and
+queries are answered, and no task is submitted. Use it so `freefall mcp` can
+attach to this idle session (the brain needs exactly one client). Stop with
+Esc twice, or with `--seconds N`. Without `--seconds` there is no time limit.
+`--text` and `--listen` together are a usage error.
 
 Screenshots are scaled down by a whole factor to at most 1920 px wide.
 `--max-width N` (320 to 7680) sets another cap. A vision model on this
@@ -109,13 +116,13 @@ the screen, text or audio to, from its `session.created`; a job an older brain
 does not report is printed as "an unknown service". `Freefall.AppImage brain`
 and `freefall-brain.cmd` run by hand do not add the flag.
 
-Consent before the first frame: a run without `--text` connects, prints
-"connected, no screen sent" and exits. It sends no frame, and the client
-builds no screen or input backend for it (on Wayland no screen-share dialog).
-A real run with `--text` names those hosted services, and the brain itself
-when `--brain` is on another machine, then waits for Enter before its first
-frame (`--yes` accepts without asking; no terminal and no `--yes` sends no
-frame). What is shared and how to stop is printed after the yes. The yes is
+Consent before the first frame: a run without `--text` and without `--listen`
+connects, prints "connected, no screen sent" and exits. It sends no frame,
+and the client builds no screen or input backend for it (on Wayland no
+screen-share dialog). A real run with `--text` or `--listen` names those
+hosted services, and the brain itself when `--brain` is on another machine,
+then waits for Enter before its first frame (`--yes` accepts without asking;
+no terminal and no `--yes` sends no frame). What is shared and how to stop is printed after the yes. The yes is
 kept per recipient in `~/.freefall/client-consent.json`
 (`%USERPROFILE%\.freefall` on Windows), and a run that names a service not
 accepted yet asks again, as the Mac app's disclosure does. `--fake` runs send

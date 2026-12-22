@@ -2,13 +2,15 @@
 //!
 //! ```text
 //! freefall-windows --fake [--brain ws://127.0.0.1:8765/v1/session] [--text "..."]
-//!                  [--mode dry-run|background|drive] [--private NAME] [--seconds N]
+//!                  [--listen] [--mode dry-run|background|drive] [--private NAME] [--seconds N]
 //! ```
 //!
 //! Dry-run is the default. `--fake` uses the fake backends (fixture frame,
 //! scripted accessibility tree, input recorder): nothing on this machine is
 //! captured or touched. Without `--fake` the OS backends are used once they
-//! exist. A headless client denies every confirmation.
+//! exist. A headless client denies every confirmation. `--listen` stays
+//! connected and keeps sending frames, without submitting a task, so MCP
+//! can attach to the idle session.
 
 use std::time::{Duration, Instant};
 
@@ -30,6 +32,11 @@ pub struct Args {
     pub private: Option<String>,
     pub fake: bool,
     pub seconds: u64,
+    /// `--seconds` was given. A `--text` run still uses `seconds` (default
+    /// 30); `--listen` without `--seconds` has no time limit.
+    pub seconds_given: bool,
+    /// Stay connected after the first frame, without submitting a task.
+    pub listen: bool,
     /// Accept the recipients the run names without being asked (real runs
     /// ask in the terminal before the first frame).
     pub yes: bool,
@@ -43,6 +50,8 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
         private: None,
         fake: false,
         seconds: 30,
+        seconds_given: false,
+        listen: false,
         yes: false,
     };
     let mut it = args.iter();
@@ -53,8 +62,12 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
             "--text" => a.text = Some(value()?),
             "--mode" => a.mode = Mode::parse(&value()?).ok_or("mode is dry-run, background, guide or drive")?,
             "--private" => a.private = Some(value()?),
-            "--seconds" => a.seconds = value()?.parse().map_err(|_| "seconds must be a number")?,
+            "--seconds" => {
+                a.seconds = value()?.parse().map_err(|_| "seconds must be a number")?;
+                a.seconds_given = true;
+            }
             "--fake" => a.fake = true,
+            "--listen" => a.listen = true,
             "--yes" => a.yes = true,
             "--help" | "-h" => return Err(USAGE.into()),
             other => return Err(format!("unknown argument {other}\n{USAGE}")),
@@ -79,10 +92,19 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
     if a.text.as_ref().is_some_and(|text| text.trim().is_empty()) {
         return Err("--text needs a non-empty request".into());
     }
+    if a.listen && a.text.is_some() {
+        return Err("--text cannot be used with --listen".into());
+    }
     Ok(a)
 }
 
-pub const USAGE: &str = "usage: --fake [--brain URL] [--text TEXT] [--mode dry-run|background|guide] [--private NAME] [--seconds N] [--yes]";
+pub const USAGE: &str = "usage: --fake [--brain URL] [--text TEXT] [--listen] [--mode dry-run|background|guide] [--private NAME] [--seconds N] [--yes]";
+
+/// Time limit of a `--listen` run: none unless `--seconds` was given (the
+/// 30 s default of a `--text` run does not apply).
+fn listen_budget(a: &Args) -> Option<Duration> {
+    a.seconds_given.then(|| Duration::from_secs(a.seconds))
+}
 
 /// The fake app instance `--private` binds to in fake runs.
 pub const FAKE_TARGET: TargetBinding = TargetBinding {
@@ -93,8 +115,10 @@ const TASK_TIMEOUT: &str = "timed out before the task ended";
 /// Brain errors that refuse the request itself: the model has no key, or a
 /// scripted demo model was asked to act outside dry-run.
 const REFUSED_REQUEST: [&str; 2] = ["missing_key", "dry_run_only"];
-/// What a run without `--text` prints: it captured nothing.
+/// What a run without `--text` or `--listen` prints: it captured nothing.
 pub const NO_SCREEN_SENT: &str = "connected, no screen sent (no --text: connection check only)";
+/// Printed once `--listen` has connected and sent the first frame.
+pub const LISTENING: &str = "listening: connected; press Esc twice to stop";
 /// Printed for a brain this launch did not start: it holds no token we
 /// gave it, so it cannot prove what it is.
 pub const NOT_VERIFIED: &str = "brain not verified: this launch did not start the brain";
@@ -182,7 +206,8 @@ impl RunHooks {
     }
 }
 
-/// Connect, send one request, answer the brain until the task ends or time is up.
+/// Connect, send one request (or stay in `--listen`), answer the brain until
+/// the task ends, listen stops, or time is up.
 /// A timeout or a task the brain stopped is an error; its lines are dropped
 /// (the binaries use [`run_with_output`], which prints them first).
 pub fn run(client_name: &str, a: &Args, backends: Backends) -> Result<Vec<String>, String> {
@@ -206,6 +231,9 @@ pub fn run_with_output(
     mut output: impl FnMut(String),
 ) -> Result<(), String> {
     // Don't submit a task the client would abandon at once.
+    if a.listen && a.text.is_some() {
+        return Err("--text cannot be used with --listen".into());
+    }
     if a.text.is_some() && a.seconds == 0 {
         return Err(TASK_TIMEOUT.into());
     }
@@ -247,11 +275,12 @@ pub fn run_with_output(
     // No request, no frame: a bare launch (the Linux menu entry, the Windows
     // Start menu check) only checks the connection and sends no frame. The
     // binaries give such a run the fake backends, so no screen backend (on
-    // Wayland, the screen-share dialog) is even opened.
-    let Some(text) = &a.text else {
+    // Wayland, the screen-share dialog) is even opened. `--listen` is not a
+    // bare launch: it captures and stays connected.
+    if a.text.is_none() && !a.listen {
         output(NO_SCREEN_SENT.into());
         return Ok(());
-    };
+    }
     // Real runs: the user accepts the recipients before the first frame.
     if let Some(gate) = &mut hooks.consent {
         // A brain on another machine receives the screen itself.
@@ -268,22 +297,32 @@ pub fn run_with_output(
         // no trace: the run exited 0 with nothing on screen (#793).
         output("first capture sent no frame".into());
     }
-    c.send_text(text)?;
     let start = Instant::now();
-    let outcome = wait_for_task(&mut c, Duration::from_secs(a.seconds), || start.elapsed());
+    let outcome = if a.listen {
+        // Idle MCP control needs a connected session that keeps sending
+        // frames. Never submit a task in listen mode.
+        output(LISTENING.into());
+        wait_while_listening(&mut c, listen_budget(a), a.seconds, || start.elapsed(), &mut output)
+    } else {
+        c.send_text(a.text.as_deref().expect("--text run"))?;
+        wait_for_task(&mut c, Duration::from_secs(a.seconds), || start.elapsed())
+    };
     // Exit: let go of anything the agent still holds (the Drop does it too,
     // for error paths; this one reports what was released).
     let released = c.release_input();
-    for r in &c.results {
-        output(format!(
-            "{} ok={} {}",
-            r.cmd_id,
-            r.ok,
-            r.error.as_deref().unwrap_or_default()
-        ));
-    }
-    for s in &c.said {
-        output(format!("say: {s}"));
+    // Listen mode already printed results as they arrived.
+    if !a.listen {
+        for r in &c.results {
+            output(format!(
+                "{} ok={} {}",
+                r.cmd_id,
+                r.ok,
+                r.error.as_deref().unwrap_or_default()
+            ));
+        }
+        for s in &c.said {
+            output(format!("say: {s}"));
+        }
     }
     if c.stopped() {
         output("stopped: Esc pressed twice".into());
@@ -368,6 +407,103 @@ fn wait_for_task<T: Transport>(
         }
     }
     Err(TASK_TIMEOUT.into())
+}
+
+/// How many results, `say` lines and labels have already been printed.
+struct Printed {
+    results: usize,
+    said: usize,
+    labels: usize,
+}
+
+/// Print command results, `say` lines and labels that arrived since the last call.
+fn print_arrived<T: Transport>(c: &Client<T>, printed: &mut Printed, output: &mut impl FnMut(String)) {
+    for r in &c.results[printed.results..] {
+        output(format!(
+            "{} ok={} {}",
+            r.cmd_id,
+            r.ok,
+            r.error.as_deref().unwrap_or_default()
+        ));
+    }
+    printed.results = c.results.len();
+    for s in &c.said[printed.said..] {
+        output(format!("say: {s}"));
+    }
+    printed.said = c.said.len();
+    for l in &c.labels[printed.labels..] {
+        output(format!("label: {l}"));
+    }
+    printed.labels = c.labels.len();
+}
+
+/// Stay connected after the first frame. Pump brain events so commands,
+/// element queries and confirmations are handled as during a task; send a
+/// frame about every second; print results as they arrive. `Ok` when the
+/// user pressed Esc twice, the brain closed the socket, or `budget` ran out.
+/// No budget: wait until the user stops or the brain closes. Polls take the
+/// remaining budget, so a huge `--seconds` never overflows an `Instant`.
+fn wait_while_listening<T: Transport>(
+    c: &mut Client<T>,
+    budget: Option<Duration>,
+    seconds: u64,
+    mut elapsed: impl FnMut() -> Duration,
+    output: &mut impl FnMut(String),
+) -> Result<(), String> {
+    let mut last_frame = Duration::ZERO;
+    let mut printed = Printed {
+        results: 0,
+        said: 0,
+        labels: 0,
+    };
+    loop {
+        if let Some(budget) = budget
+            && budget.saturating_sub(elapsed()).is_zero()
+        {
+            print_arrived(c, &mut printed, output);
+            output(format!("listening: --seconds {seconds} elapsed"));
+            return Ok(());
+        }
+        c.poll_user()?;
+        if c.stopped() {
+            print_arrived(c, &mut printed, output);
+            return Ok(());
+        }
+        let timeout = match budget {
+            Some(budget) => budget.saturating_sub(elapsed()).min(Duration::from_millis(100)),
+            None => Duration::from_millis(100),
+        };
+        if timeout.is_zero() {
+            print_arrived(c, &mut printed, output);
+            output(format!("listening: --seconds {seconds} elapsed"));
+            return Ok(());
+        }
+        match c.pump(timeout) {
+            Ok(_) => {}
+            Err(e) if e.starts_with("brain closed the session") => {
+                print_arrived(c, &mut printed, output);
+                output(format!("listening: {e}"));
+                return Ok(());
+            }
+            Err(e) => return Err(e),
+        }
+        if c.stopped() {
+            print_arrived(c, &mut printed, output);
+            return Ok(()); // Esc twice while a batch ran
+        }
+        print_arrived(c, &mut printed, output);
+        let now = elapsed();
+        if let Some(budget) = budget
+            && now >= budget
+        {
+            output(format!("listening: --seconds {seconds} elapsed"));
+            return Ok(());
+        }
+        if now.saturating_sub(last_frame) >= Duration::from_secs(1) {
+            c.capture_once()?;
+            last_frame = elapsed();
+        }
+    }
 }
 
 #[cfg(test)]
@@ -510,6 +646,7 @@ mod tests {
     }
 
     /// What a stub brain received: frames, and the kinds of text messages.
+    #[derive(Debug)]
     struct Received {
         frames: usize,
         kinds: Vec<String>,
@@ -777,5 +914,346 @@ mod tests {
                 .as_deref(),
             Some("FixtureApp")
         );
+        let listen = parse_args(&s(&["--fake", "--listen"])).unwrap();
+        assert!(listen.listen && listen.text.is_none() && !listen.seconds_given);
+        assert_eq!(
+            listen_budget(&listen),
+            None,
+            "--listen without --seconds has no 30 s limit"
+        );
+        assert_eq!(
+            listen_budget(&parse_args(&s(&["--listen", "--seconds", "5"])).unwrap()),
+            Some(Duration::from_secs(5))
+        );
+        let both = parse_args(&s(&["--listen", "--text", "hi"])).unwrap_err();
+        assert!(both.contains("--text") && both.contains("--listen"), "{both}");
+        assert!(
+            parse_args(&s(&["--listen", "--mode", "background"]))
+                .unwrap_err()
+                .contains("--private")
+        );
+        assert!(parse_args(&s(&["--listen", "--mode", "drive"])).is_err());
+    }
+
+    /// A WebSocket brain that answers `session.create` and then runs `after`
+    /// on the open socket (listen tests: send commands, keep reading, close).
+    fn listen_brain(
+        created: serde_json::Value,
+        after: impl FnOnce(&mut tungstenite::WebSocket<std::net::TcpStream>) + Send + 'static,
+    ) -> (String, std::thread::JoinHandle<Received>) {
+        use crate::protocol::{encode, ev};
+        use tungstenite::Message;
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("ws://{}/v1/session", listener.local_addr().unwrap());
+        let handle = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            let mut ws = tungstenite::accept(stream).unwrap();
+            let mut got = Received {
+                frames: 0,
+                kinds: Vec::new(),
+            };
+            loop {
+                match ws.read() {
+                    Ok(Message::Binary(_)) => got.frames += 1,
+                    Ok(Message::Text(text)) => {
+                        let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+                        let kind = v["type"].as_str().unwrap_or_default().to_string();
+                        if kind == ev::SESSION_CREATE {
+                            ws.send(Message::text(encode(
+                                ev::SESSION_CREATED,
+                                Some("s_1"),
+                                0.0,
+                                1,
+                                &created,
+                            )))
+                            .unwrap();
+                        }
+                        got.kinds.push(kind);
+                        if got.kinds.len() == 1 {
+                            break;
+                        }
+                    }
+                    Ok(Message::Close(_)) | Err(_) => return got,
+                    Ok(_) => {}
+                }
+            }
+            after(&mut ws);
+            while let Ok(msg) = ws.read() {
+                match msg {
+                    Message::Binary(_) => got.frames += 1,
+                    Message::Text(text) => {
+                        let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+                        got.kinds.push(v["type"].as_str().unwrap_or_default().to_string());
+                    }
+                    Message::Close(_) => break,
+                    _ => {}
+                }
+            }
+            got
+        });
+        (url, handle)
+    }
+
+    #[test]
+    fn listen_connects_sends_no_task_and_stays_until_seconds() {
+        // Stay up while the brain keeps the socket open; --seconds 1 ends it.
+        // A one-shot connection check would return at once; this run must last
+        // about the --seconds budget.
+        let (url, brain) = listen_brain(anthropic_brain(), |_ws| {
+            std::thread::sleep(Duration::from_millis(1200));
+        });
+        let a = parse_args(&s(&["--brain", &url, "--fake", "--listen", "--seconds", "1"])).unwrap();
+        let mut out = Vec::new();
+        let started = std::time::Instant::now();
+        run_with_output("test", &a, fakes::backends(None).0, RunHooks::fake(), |l| out.push(l)).unwrap();
+        assert!(
+            started.elapsed() >= Duration::from_millis(800),
+            "listen ended before --seconds: {:?}",
+            started.elapsed()
+        );
+        let got = brain.join().unwrap();
+        assert!(got.frames >= 1, "{out:?} {got:?}");
+        assert!(
+            !got.kinds.iter().any(|k| k == crate::protocol::ev::INPUT_TEXT_APPEND),
+            "{:?}",
+            got.kinds
+        );
+        assert!(out.iter().any(|l| l == LISTENING), "{out:?}");
+        assert!(out.iter().any(|l| l == "listening: --seconds 1 elapsed"), "{out:?}");
+    }
+
+    #[test]
+    fn listen_without_seconds_is_not_the_thirty_second_default() {
+        use crate::protocol::{encode, ev};
+        use crate::transport::mem_pair;
+        use serde_json::json;
+
+        let (transport, mut brain) = mem_pair();
+        let (backends, h) = fakes::backends(None);
+        let mut c = Client::new(ClientConfig::new("test"), transport, backends);
+        brain
+            .send_text(encode(
+                ev::SESSION_CREATED,
+                Some("s_1"),
+                0.0,
+                1,
+                &json!({"session": "s_1", "brain": "test"}),
+            ))
+            .unwrap();
+        c.start(Duration::from_secs(1)).unwrap();
+        c.capture_once().unwrap();
+        // Clock jumps past the 30 s default; with no budget the loop stays
+        // until the brain closes, which is a clean stop.
+        let closer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(150));
+            drop(brain);
+        });
+        let mut clock = [Duration::ZERO]
+            .into_iter()
+            .chain(std::iter::repeat(Duration::from_secs(31)));
+        let mut out = Vec::new();
+        wait_while_listening(&mut c, None, 30, || clock.next().unwrap(), &mut |l| out.push(l)).unwrap();
+        closer.join().unwrap();
+        assert!(*h.grabs.borrow() >= 1);
+        assert!(out.iter().any(|l| l.starts_with("listening: brain closed")), "{out:?}");
+        assert!(!out.iter().any(|l| l.contains("elapsed")), "{out:?}");
+    }
+
+    #[test]
+    fn listen_seconds_ends_the_wait() {
+        use crate::protocol::{encode, ev};
+        use crate::transport::mem_pair;
+        use serde_json::json;
+
+        let (transport, mut brain) = mem_pair();
+        let mut c = Client::new(ClientConfig::new("test"), transport, fakes::backends(None).0);
+        brain
+            .send_text(encode(
+                ev::SESSION_CREATED,
+                Some("s_1"),
+                0.0,
+                1,
+                &json!({"session": "s_1", "brain": "test"}),
+            ))
+            .unwrap();
+        c.start(Duration::from_secs(1)).unwrap();
+        c.capture_once().unwrap();
+        let mut clock = [0, 1, 1, 1].into_iter().map(Duration::from_secs);
+        let mut out = Vec::new();
+        wait_while_listening(
+            &mut c,
+            Some(Duration::from_secs(1)),
+            1,
+            || clock.next().unwrap_or(Duration::from_secs(1)),
+            &mut |l| out.push(l),
+        )
+        .unwrap();
+        assert!(out.iter().any(|l| l == "listening: --seconds 1 elapsed"), "{out:?}");
+    }
+
+    #[test]
+    fn listen_sends_frames_while_idle() {
+        use crate::protocol::{encode, ev};
+        use crate::transport::mem_pair;
+        use serde_json::json;
+
+        let (transport, mut brain) = mem_pair();
+        let (backends, h) = fakes::backends(None);
+        let mut c = Client::new(ClientConfig::new("test"), transport, backends);
+        brain
+            .send_text(encode(
+                ev::SESSION_CREATED,
+                Some("s_1"),
+                0.0,
+                1,
+                &json!({"session": "s_1", "brain": "test"}),
+            ))
+            .unwrap();
+        c.start(Duration::from_secs(1)).unwrap();
+        c.capture_once().unwrap();
+        assert_eq!(*h.grabs.borrow(), 1);
+        // First read sits at the one-second refresh; the next hits the budget.
+        let mut clock = [0, 1, 1, 2].into_iter().map(Duration::from_secs);
+        wait_while_listening(
+            &mut c,
+            Some(Duration::from_secs(2)),
+            2,
+            || clock.next().unwrap_or(Duration::from_secs(2)),
+            &mut |_| {},
+        )
+        .unwrap();
+        assert!(*h.grabs.borrow() >= 2, "idle listen must keep sending frames");
+    }
+
+    #[test]
+    fn listen_answers_commands_queries_and_confirmations() {
+        use crate::protocol::{encode, ev};
+        use crate::transport::{Incoming, mem_pair};
+        use serde_json::json;
+
+        let (transport, mut brain) = mem_pair();
+        let (backends, h) = fakes::backends(Some(FAKE_TARGET));
+        let mut cfg = ClientConfig::new("test");
+        cfg.mode = Mode::DryRun;
+        cfg.scope = CaptureScope::Private {
+            display: 1,
+            binding: FAKE_TARGET,
+            name: "Fixture".into(),
+        };
+        let mut c = Client::new(cfg, transport, backends);
+        brain
+            .send_text(encode(
+                ev::SESSION_CREATED,
+                Some("s_1"),
+                0.0,
+                1,
+                &json!({"session": "s_1", "brain": "test"}),
+            ))
+            .unwrap();
+        c.start(Duration::from_secs(1)).unwrap();
+        c.capture_once().unwrap();
+
+        // Backends are not Send, so the listen loop stays on this thread and
+        // the fake brain runs on the other. Dropping the brain ends listen.
+        let sender = std::thread::spawn(move || {
+            while let Ok(Some(Incoming::Text(_) | Incoming::Binary(_))) = brain.recv(Duration::from_millis(20)) {}
+            let click = json!({"cmds": [{"cmd_id": "c_1", "line": "click 10 10", "frame_seq": 1, "mode": "dry-run"}]});
+            brain
+                .send_text(encode(ev::COMMANDS, Some("s_1"), 1.0, 2, &click))
+                .unwrap();
+            brain
+                .send_text(encode(ev::AX_QUERY, Some("s_1"), 1.0, 3, &json!({"query_id": "q_1"})))
+                .unwrap();
+            brain
+                .send_text(encode(
+                    ev::CONFIRM_REQUEST,
+                    Some("s_1"),
+                    1.0,
+                    4,
+                    &json!({"confirm_id": "k_1", "summary": "send it", "countdown_s": 5.0}),
+                ))
+                .unwrap();
+            brain
+                .send_text(encode(ev::SAY, Some("s_1"), 1.0, 5, &json!({"text": "ready"})))
+                .unwrap();
+            brain
+                .send_text(encode(
+                    ev::LABEL_UPDATED,
+                    Some("s_1"),
+                    1.0,
+                    6,
+                    &json!({"label": "Listening"}),
+                ))
+                .unwrap();
+            let mut kinds = Vec::new();
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            while std::time::Instant::now() < deadline {
+                match brain.recv(Duration::from_millis(50)) {
+                    Ok(Some(Incoming::Text(t))) => {
+                        let v: serde_json::Value = serde_json::from_str(&t).unwrap();
+                        kinds.push(v["type"].as_str().unwrap_or_default().to_string());
+                        if kinds.iter().any(|k| k == ev::COMMAND_RESULTS)
+                            && kinds.iter().any(|k| k == ev::AX_RESULT)
+                            && kinds.iter().any(|k| k == ev::CONFIRM_REPLY)
+                        {
+                            return kinds;
+                        }
+                    }
+                    Ok(Some(_)) | Ok(None) => {}
+                    Err(_) => break,
+                }
+            }
+            kinds
+        });
+        let mut clock = std::iter::repeat(Duration::ZERO);
+        let mut out = Vec::new();
+        wait_while_listening(&mut c, None, 30, || clock.next().unwrap(), &mut |l| out.push(l)).unwrap();
+        let kinds = sender.join().unwrap();
+        assert!(kinds.iter().any(|k| k == ev::COMMAND_RESULTS), "{kinds:?} {out:?}");
+        assert!(kinds.iter().any(|k| k == ev::AX_RESULT), "{kinds:?}");
+        assert!(kinds.iter().any(|k| k == ev::CONFIRM_REPLY), "{kinds:?}");
+        assert!(c.results.iter().any(|r| r.cmd_id == "c_1" && r.ok), "{:?}", c.results);
+        assert!(h.posted.borrow().is_empty(), "dry-run never posts");
+        assert!(out.iter().any(|l| l.starts_with("c_1 ok=true")), "{out:?}");
+        assert!(out.iter().any(|l| l == "say: ready"), "{out:?}");
+        assert!(out.iter().any(|l| l == "label: Listening"), "{out:?}");
+        assert!(!kinds.iter().any(|k| k == ev::INPUT_TEXT_APPEND), "{kinds:?}");
+    }
+
+    #[test]
+    fn listen_stops_on_escape_twice() {
+        use crate::protocol::{encode, ev};
+        use crate::safety::{UserEvent, UserEventKind};
+        use crate::transport::mem_pair;
+        use serde_json::json;
+
+        let (transport, mut brain) = mem_pair();
+        let mut c = Client::new(ClientConfig::new("test"), transport, fakes::backends(None).0);
+        brain
+            .send_text(encode(
+                ev::SESSION_CREATED,
+                Some("s_1"),
+                0.0,
+                1,
+                &json!({"session": "s_1", "brain": "test"}),
+            ))
+            .unwrap();
+        c.start(Duration::from_secs(1)).unwrap();
+        c.capture_once().unwrap();
+        let esc = |t| UserEvent {
+            kind: UserEventKind::KeyDown { escape: true },
+            tag: 0,
+            t,
+        };
+        let mut polls = 0;
+        c.set_user_monitor(Box::new(move || {
+            polls += 1;
+            if polls == 1 { vec![esc(0.0), esc(0.2)] } else { vec![] }
+        }));
+        let mut out = Vec::new();
+        wait_while_listening(&mut c, None, 30, || Duration::ZERO, &mut |l| out.push(l)).unwrap();
+        assert!(c.stopped());
     }
 }

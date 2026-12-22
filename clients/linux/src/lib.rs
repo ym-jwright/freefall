@@ -192,10 +192,12 @@ pub fn main() -> i32 {
         }
     };
     let print = |line: String| println!("{line}");
-    // A run without --text only checks the connection: it builds no screen
-    // backend at all (on Wayland that would open the screen-share dialog and
-    // a PipeWire stream), so the fake ones stand in and no frame is sent.
-    let result = if a.fake || a.text.is_none() {
+    // A run without --text or --listen only checks the connection: it builds
+    // no screen backend at all (on Wayland that would open the screen-share
+    // dialog and a PipeWire stream), so the fake ones stand in and no frame
+    // is sent. --listen captures and stays connected, so a real run takes
+    // the real backends.
+    let result = if a.fake || (a.text.is_none() && !a.listen) {
         let backends = fakes::backends(a.private.as_ref().map(|_| FAKE_TARGET)).0;
         runner::run_with_output(CLIENT_NAME, &a, backends, RunHooks::fake(), print)
     } else {
