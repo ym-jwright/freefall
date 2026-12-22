@@ -1,11 +1,12 @@
 //! The WebSocket to the brain, and an in-memory pair for tests.
 //!
-//! The skeleton speaks plain `ws://` to a brain on this machine only
-//! (127.0.0.1, ::1 or localhost). A remote brain over `wss://` is a later,
+//! Plain `ws://` goes to a brain on this machine (127.0.0.1, ::1, localhost)
+//! or on the local network (private/link-local addresses such as 192.168.x.x).
+//! A brain anywhere else, and any remote brain over `wss://`, is a later,
 //! opt-in step.
 
 use std::io::{self, ErrorKind, Read, Write};
-use std::net::{Shutdown, SocketAddr, TcpStream, ToSocketAddrs};
+use std::net::{IpAddr, Shutdown, SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError, channel, sync_channel};
 use std::time::{Duration, Instant};
 
@@ -31,7 +32,20 @@ pub trait Transport {
     }
 }
 
-/// Parse `ws://HOST:PORT/v1/session` and refuse anything that is not loopback.
+/// True for an address on this machine or on the local network: loopback,
+/// private (RFC 1918 / IPv6 ULA) or link-local. Plain `ws://` goes only here.
+fn is_local(ip: &IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_loopback() || v4.is_private() || v4.is_link_local(),
+        IpAddr::V6(v6) => {
+            let first = v6.segments()[0];
+            v6.is_loopback() || (first & 0xfe00) == 0xfc00 || (first & 0xffc0) == 0xfe80
+        }
+    }
+}
+
+/// Parse `ws://HOST:PORT/v1/session` and refuse anything that is not on this
+/// machine or on the local network (see [`is_local`]).
 pub fn loopback_addr(url: &str) -> Result<SocketAddr, String> {
     let rest = url
         .strip_prefix("ws://")
@@ -51,8 +65,8 @@ pub fn loopback_addr(url: &str) -> Result<SocketAddr, String> {
         .map_err(|e| format!("bad brain address: {e}"))?
         .collect();
     let addr = addrs.first().copied().ok_or("bad brain address")?;
-    if !addrs.iter().all(|a| a.ip().is_loopback()) {
-        return Err("the brain must be on this machine (loopback)".into());
+    if !addrs.iter().all(|a| is_local(&a.ip())) {
+        return Err("the brain must be on this machine or the local network".into());
     }
     Ok(addr)
 }
@@ -317,11 +331,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_loopback_brains() {
+    fn local_network_brains_only() {
         assert!(loopback_addr("ws://127.0.0.1:8765/v1/session").is_ok());
         assert!(loopback_addr("ws://[::1]:8765/v1/session").is_ok());
-        assert!(loopback_addr("ws://10.0.0.2:8765/v1/session").is_err());
+        assert!(loopback_addr("ws://192.168.4.37:8765/v1/session").is_ok());
+        assert!(loopback_addr("ws://10.0.0.2:8765/v1/session").is_ok());
+        assert!(loopback_addr("ws://172.16.5.1:8765/v1/session").is_ok());
         assert!(loopback_addr("ws://8.8.8.8:80/v1/session").is_err());
+        assert!(loopback_addr("ws://203.0.113.9:8765/v1/session").is_err());
         assert!(loopback_addr("wss://127.0.0.1:8765/v1/session").is_err());
         assert!(loopback_addr("ws://127.0.0.1:8765/other").is_err());
         let with_credentials = format!("ws://user{}127.0.0.1:8765/v1/session", '@');
