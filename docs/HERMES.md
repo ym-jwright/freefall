@@ -182,6 +182,12 @@ freefall-windows --brain ws://HOST:8765/v1/session --mode drive --drive-consent 
 
 `--ui` is Windows-only. It shows a small always-on-top pill that is not captured: Listening / Working / You have control / Waiting for approval, Give control back, Disconnect, and Approve / Deny for safety confirmations. Without `--ui`, the headless client answers every confirmation with deny. Esc twice takes control; Esc twice again disconnects.
 
+`--confirm-approve` answers every safety-gate confirmation yes without asking, with or without
+`--ui` (it wins over the pill). It is an explicit acceptance like `--yes` and `--drive-consent`, and
+it removes the one human check before gated sends, deletes, payments and credentials: pass it only
+for a supervised, unattended run that really needs it, and drop it afterwards. Esc twice still takes
+control and disconnects.
+
 ### Linux client
 
 On the Linux desktop:

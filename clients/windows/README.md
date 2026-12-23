@@ -9,7 +9,7 @@ implemented. The default URL is still `ws://127.0.0.1:8765/v1/session`.
 ```
 freefall-windows [--brain ws://127.0.0.1:8765/v1/session] [--text "..."] [--listen]
                  [--mode dry-run|background|guide|drive] [--private APP] [--seconds N]
-                 [--yes] [--drive-consent] [--ui]
+                 [--yes] [--drive-consent] [--ui] [--confirm-approve]
 freefall-windows --fake ...      # fake backends, any OS: nothing captured or touched
 ```
 
@@ -39,7 +39,9 @@ Esc twice takes control: the session stays connected, capture pauses, and
 commands are refused. Esc twice again disconnects. `--ui` shows a small
 always-on-top pill (Windows only, not shared in frames) with the state,
 Give control back, Disconnect, and Approve / Deny for safety confirmations.
-Without `--ui` the headless client answers every confirmation with deny.
+Without `--ui` the headless client answers every confirmation with deny. `--confirm-approve`
+answers every confirmation yes without asking (it wins over `--ui`); use it only for a supervised
+unattended run that needs gated actions, then drop it.
 
 ```
 freefall-windows --brain ws://HOST:8765/v1/session --mode drive --drive-consent --listen --yes --ui

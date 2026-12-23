@@ -3,7 +3,7 @@
 //! ```text
 //! freefall-windows --fake [--brain ws://127.0.0.1:8765/v1/session] [--text "..."]
 //!                  [--listen] [--mode dry-run|background|guide|drive] [--private NAME]
-//!                  [--seconds N] [--yes] [--drive-consent] [--ui]
+//!                  [--seconds N] [--yes] [--drive-consent] [--ui] [--confirm-approve]
 //! ```
 //!
 //! Dry-run is the default. `--fake` uses the fake backends (fixture frame,
@@ -49,6 +49,9 @@ pub struct Args {
     pub drive_consent: bool,
     /// Show the Windows pill (real Windows client only).
     pub ui: bool,
+    /// Answer every safety-gate confirmation yes without asking (no UI).
+    /// Use only when a run is unattended on purpose.
+    pub approve: bool,
 }
 
 pub fn parse_args(args: &[String]) -> Result<Args, String> {
@@ -64,6 +67,7 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
         yes: false,
         drive_consent: false,
         ui: false,
+        approve: false,
     };
     let mut it = args.iter();
     while let Some(flag) = it.next() {
@@ -82,6 +86,7 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
             "--yes" => a.yes = true,
             "--drive-consent" => a.drive_consent = true,
             "--ui" => a.ui = true,
+            "--confirm-approve" => a.approve = true,
             "--help" | "-h" => return Err(USAGE.into()),
             other => return Err(format!("unknown argument {other}\n{USAGE}")),
         }
@@ -116,7 +121,7 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
     Ok(a)
 }
 
-pub const USAGE: &str = "usage: --fake [--brain URL] [--text TEXT] [--listen] [--mode dry-run|background|guide|drive] [--private NAME] [--seconds N] [--yes] [--drive-consent] [--ui]";
+pub const USAGE: &str = "usage: --fake [--brain URL] [--text TEXT] [--listen] [--mode dry-run|background|guide|drive] [--private NAME] [--seconds N] [--yes] [--drive-consent] [--ui] [--confirm-approve]";
 
 /// Time limit of a `--listen` run: none unless `--seconds` was given (the
 /// 30 s default of a `--text` run does not apply).
@@ -268,6 +273,10 @@ pub fn run_with_output(
     // The pill asks; a headless client (and the 313715f Approve test helper) stay as they were.
     if a.ui || hooks.ui.is_some() {
         cfg.confirm = ConfirmPolicy::Ask;
+    }
+    // --confirm-approve answers every confirmation yes without asking; it wins over --ui.
+    if a.approve {
+        cfg.confirm = ConfirmPolicy::Approve;
     }
     if let Some(name) = &a.private {
         // Select once. Capture still checks the bound instance on every frame.
@@ -935,6 +944,13 @@ mod tests {
     fn drive_consent_is_a_flag() {
         assert!(parse_args(&s(&["--drive-consent"])).unwrap().drive_consent);
         assert!(!parse_args(&s(&[])).unwrap().drive_consent);
+    }
+
+    #[test]
+    fn confirm_approve_is_a_flag() {
+        assert!(parse_args(&s(&["--confirm-approve"])).unwrap().approve);
+        assert!(!parse_args(&s(&[])).unwrap().approve);
+        assert!(USAGE.contains("--confirm-approve"));
     }
 
     #[test]
