@@ -8,7 +8,8 @@ implemented. The default URL is still `ws://127.0.0.1:8765/v1/session`.
 
 ```
 freefall-windows [--brain ws://127.0.0.1:8765/v1/session] [--text "..."] [--listen]
-                 [--mode dry-run|background|guide] [--private APP] [--seconds N]
+                 [--mode dry-run|background|guide|drive] [--private APP] [--seconds N]
+                 [--yes] [--drive-consent]
 freefall-windows --fake ...      # fake backends, any OS: nothing captured or touched
 ```
 
@@ -78,11 +79,16 @@ has focus: Windows does not pass input meant for an elevated window to a
 non-elevated process's hooks. Click a normal window first, or close the
 terminal running `freefall-windows`. The client says so before the first frame.
 
-Drive mode needs a consent UI the headless binary does not have, so
-`freefall-windows` refuses `--mode drive` today (TODO in
-`clients/core/src/runner.rs`). The drive fixes above are tested with fakes on
-any OS and, on the Windows runner, by `tests/e2e_windows.rs`; none has run on
-a real desktop yet.
+Drive mode posts the real mouse pointer and keyboard on this desktop. The
+headless binary allows `--mode drive` only with `--drive-consent`, which is
+an explicit acceptance of that, the same kind of flag as `--yes`. Full
+screen is the default scope; `--private APP` limits drive to one app. Esc
+twice stops everything and releases anything held. Headless confirmations
+are still denied, so gated sends, deletes and payments are refused. The
+drive fixes above are tested with fakes on any OS and, on the Windows
+runner, by `tests/e2e_windows.rs`; they have not yet been verified on a real
+Windows desktop (the NOTE in `clients/core/src/runner.rs`), so test drive
+mode live on Windows before relying on it.
 
 The session sends `platform: "windows"` in `session.create`, so the brain plans
 ctrl shortcuts (`cmd` is the Windows key there), the safety gate confirms

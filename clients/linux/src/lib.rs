@@ -71,11 +71,17 @@ pub fn disclosure(a: &Args) -> String {
         Some(name) => format!("only the windows of {name} (Private mode)"),
         None => "your full screen (display 1)".into(),
     };
-    format!(
+    let mut text = format!(
         "Freefall is sharing {what} with the brain at {} until this run ends. \
          Press Esc twice to stop everything (on Wayland: the stop shortcut you confirm).",
         a.brain
-    )
+    );
+    if a.mode == Mode::Drive {
+        text.push_str(
+            " drive mode: Freefall moves your real mouse pointer and types real keys on this desktop; Esc twice stops everything.",
+        );
+    }
+    text
 }
 
 /// The real backends for one run, with the app instance `--private` resolved
@@ -429,6 +435,32 @@ mod tests {
         assert!(disclosure(&full).contains("full screen") && disclosure(&full).contains("Esc twice"));
         let private = runner::parse_args(&["--private".to_string(), "gedit".to_string()]).unwrap();
         assert!(disclosure(&private).contains("only the windows of gedit"));
+        assert!(
+            !disclosure(&full).contains("drive mode:"),
+            "today's text stays when the run is not drive"
+        );
+        let drive =
+            runner::parse_args(&["--mode".to_string(), "drive".to_string(), "--drive-consent".to_string()]).unwrap();
+        let drive_text = disclosure(&drive);
+        assert!(drive_text.starts_with(&disclosure(&full)));
+        assert!(drive_text.contains(
+            "drive mode: Freefall moves your real mouse pointer and types real keys on this desktop; Esc twice stops everything."
+        ));
+        let private_drive = runner::parse_args(&[
+            "--mode".to_string(),
+            "drive".to_string(),
+            "--drive-consent".to_string(),
+            "--private".to_string(),
+            "gedit".to_string(),
+        ])
+        .unwrap();
+        assert!(disclosure(&private_drive).contains("only the windows of gedit"));
+        assert!(disclosure(&private_drive).contains("drive mode:"));
+        assert!(
+            require_monitor(Mode::Drive, None)
+                .unwrap_err()
+                .contains("stop the agent")
+        );
         assert_eq!(platform_of(CLIENT_NAME), Some("linux"));
         assert!(require_monitor(Mode::DryRun, None).is_ok());
         assert!(require_monitor(Mode::Guide, None).is_ok());

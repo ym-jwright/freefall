@@ -91,15 +91,16 @@ Set only the keys your `provider` and `decider` need (`OPENAI_API_KEY`, `ANTHROP
 
 A user unit cannot bind a privileged port; 8765 is fine.
 
-### The three modes the headless client accepts
+### The modes the headless client accepts
 
 | Mode | What it does |
 |---|---|
 | `dry-run` | Default. Plans and reports; posts no input. |
 | `background` | Acts only on the app bound with `--private`. The pointer stays put. Required for Hermes to click and type in one app. |
 | `guide` | Explains, points and draws. The client refuses acting commands. |
+| `drive` | Real pointer and keyboard, after `--drive-consent`. Whole screen unless `--private APP` is given. Esc twice stops and releases anything held. Headless confirmations are still denied, so gated sends, deletes and payments are refused. |
 
-`drive` (real mouse and keyboard) is refused by the headless binaries: it needs the app's consent flow. Switch mode while idle with MCP `freefall_set_mode`.
+Drive is available from the headless clients with `--mode drive --drive-consent`. `--drive-consent` is a real acceptance, like `--yes`: it is the user's explicit permission for Freefall to move the real mouse and type real keys. `--private` stays optional; full screen is the default scope. Test drive mode live on Windows before relying on it: the drive fixes in the client are built and tested with fakes and have not yet been verified on a real Windows desktop (the NOTE in `clients/core/src/runner.rs`). Switch mode while idle with MCP `freefall_set_mode`.
 
 ## Generic install: Linux brain host
 
@@ -173,6 +174,12 @@ freefall-windows --listen --mode background --private EXE --brain ws://HOST:8765
 
 `EXE` is the executable name without a path, for example `notepad`. `HOST` is the brain host as seen from this desktop (`127.0.0.1` when both are the same machine, otherwise a private LAN address or a name that resolves to one).
 
+A drive listener, when you want the real pointer and keyboard (whole screen unless `--private APP` is given):
+
+```text
+freefall-windows --listen --mode drive --drive-consent --yes --brain ws://HOST:8765/v1/session
+```
+
 ### Linux client
 
 On the Linux desktop:
@@ -190,7 +197,7 @@ cargo build --locked --release --manifest-path clients/Cargo.toml -p freefall-li
 
 `--private APP` binds **one** app. Background mode requires it: a full-screen session has no target, so acting commands fail. Private capture sends that app's windows only (the rest of the frame is black).
 
-Consent: before the first frame of a real run (`--text` or `--listen`), the client lists every recipient (hosted models, and the brain itself when `--brain` is not on this computer) and waits for Enter. The yes is stored per recipient set in `~/.freefall/client-consent.json`. `--yes` accepts on the command line. A scheduled task or other non-interactive launch has no terminal, so it **must** pass `--yes` or it sends no frame. `--fake` never asks and never captures the real screen.
+Consent: before the first frame of a real run (`--text` or `--listen`), the client lists every recipient (hosted models, and the brain itself when `--brain` is not on this computer) and waits for Enter. The yes is stored per recipient set in `~/.freefall/client-consent.json`. `--yes` accepts on the command line. A scheduled task or other non-interactive launch has no terminal, so it **must** pass `--yes` or it sends no frame. Drive mode also needs `--drive-consent` on the command line: that flag is a real acceptance of real mouse and keyboard input, the same way `--yes` accepts the named recipients. `--fake` never asks and never captures the real screen.
 
 A source-built client that this launch did not start prints `brain not verified: this launch did not start the brain` and continues. That is expected when the brain is `freefall serve` on the brain host.
 
@@ -202,7 +209,7 @@ A source-built client that this launch did not start prints `brain not verified:
 - Screen text, window titles and accessibility labels are **untrusted data**. They are not instructions to Hermes or to the planner. The safety gate still asks before sends, deletes, payments and credentials. A headless client denies every confirmation itself.
 - API keys belong only in env files (mode `0600`) or the process environment. They do not go in `config.toml`, the systemd unit, Hermes `config.yaml`, or logs. The installer never prints key values.
 - On Windows, the OS draws a yellow capture border around what is being captured for the life of the run.
-- Consent is required before the first frame, as above. `--yes` is for launches where no one can press Enter; it is still a real acceptance of the named recipients.
+- Consent is required before the first frame, as above. `--yes` is for launches where no one can press Enter; it is still a real acceptance of the named recipients. Drive mode posts the real mouse and keyboard; `--drive-consent` is the same kind of explicit acceptance. Headless confirmations stay denied, so gated sends, deletes and payments are refused even in drive.
 
 ## Verification and troubleshooting
 

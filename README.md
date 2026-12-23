@@ -401,6 +401,12 @@ freefall-windows --listen --mode background --private EXE --brain ws://HOST:8765
 freefall-linux   --listen --mode background --private APP --brain ws://HOST:8765/v1/session --yes
 ```
 
+The headless clients default to dry-run. Background needs `--private`. Drive (real pointer and keyboard, whole screen unless `--private APP` is given) needs `--drive-consent`, an explicit acceptance like `--yes`. Esc twice stops and releases anything held. A headless client denies every confirmation, so gated sends, deletes and payments are refused.
+
+```text
+freefall-windows --listen --mode drive --drive-consent --yes --brain ws://HOST:8765/v1/session
+```
+
 ## Use any model
 
 | Provider string | Uses |
@@ -517,7 +523,7 @@ For models that use a 0–1000 grid, Guide scales each point of a pen or marker 
 
 While Freefall runs, it streams your screen to the model you pick, like other screen agents. The first time, one screen says so before any frame is sent: "Freefall sends your screen, your voice and the text of the app you are using to <provider>, while it is running." You accept it once. While it is connected, the menu bar shows what goes where: "Screen → OpenAI" while it works for you, "Shared with OpenAI when you ask" while idle, and "OpenRouter (Google model)" when a router passes your request on.
 
-The Windows and Linux previews do the same in the terminal. A run with `--text` or `--listen` prints the hosted services the brain reports and waits for Enter before the first frame; `--yes` accepts on the command line. The answer is kept in `~/.freefall/client-consent.json`, and a run that names a service you have not accepted asks again. A run without `--text` and without `--listen` only checks the connection and sends no frame. `--listen` then stays connected and keeps sending frames, without submitting a task, so MCP can control that session. `--fake` sends a test image, never your screen, and does not ask.
+The Windows and Linux previews do the same in the terminal. A run with `--text` or `--listen` prints the hosted services the brain reports and waits for Enter before the first frame; `--yes` accepts on the command line. Drive mode (`--mode drive`) also needs `--drive-consent`: Freefall then moves the real mouse pointer and types real keys, on the whole screen unless `--private APP` is given. The recipient yes is kept in `~/.freefall/client-consent.json`, and a run that names a service you have not accepted asks again. A run without `--text` and without `--listen` only checks the connection and sends no frame. `--listen` then stays connected and keeps sending frames, without submitting a task, so MCP can control that session. `--fake` sends a test image, never your screen, and does not ask.
 
 | What | Whole screen (default) | Private mode (one app) |
 |---|---|---|

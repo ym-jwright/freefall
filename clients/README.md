@@ -33,14 +33,17 @@ cargo run --manifest-path clients/Cargo.toml -p freefall-linux -- --fake --text 
 
 Modes: dry-run (the default), background (needs `--private`: it acts only on
 the bound app), guide (explain, point and draw; the client refuses every
-acting command itself) and drive (needs the app's consent flow, so the
-headless binaries refuse it).
+acting command itself) and drive (real mouse and keyboard on the whole
+screen unless `--private APP` is given; needs `--drive-consent`, an explicit
+acceptance like `--yes`. Esc twice stops and releases anything held.
+Headless confirmations are still denied, so gated sends, deletes and
+payments are refused).
 
 ## Linux client
 
 ```
-freefall-linux [--brain URL] [--text TEXT] [--listen] [--mode dry-run|background|guide] [--private NAME|pid:N]
-               [--seconds N] [--max-width N]
+freefall-linux [--brain URL] [--text TEXT] [--listen] [--mode dry-run|background|guide|drive] [--private NAME|pid:N]
+               [--seconds N] [--max-width N] [--yes] [--drive-consent]
 ```
 
 `--listen` connects like a run with `--text`, sends the first frame, then stays

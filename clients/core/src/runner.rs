@@ -2,7 +2,8 @@
 //!
 //! ```text
 //! freefall-windows --fake [--brain ws://127.0.0.1:8765/v1/session] [--text "..."]
-//!                  [--listen] [--mode dry-run|background|drive] [--private NAME] [--seconds N]
+//!                  [--listen] [--mode dry-run|background|guide|drive] [--private NAME]
+//!                  [--seconds N] [--yes] [--drive-consent]
 //! ```
 //!
 //! Dry-run is the default. `--fake` uses the fake backends (fixture frame,
@@ -10,7 +11,8 @@
 //! captured or touched. Without `--fake` the OS backends are used once they
 //! exist. A headless client denies every confirmation. `--listen` stays
 //! connected and keeps sending frames, without submitting a task, so MCP
-//! can attach to the idle session.
+//! can attach to the idle session. Drive mode posts the real mouse and
+//! keyboard and is refused unless the user also passes `--drive-consent`.
 
 use std::time::{Duration, Instant};
 
@@ -40,6 +42,8 @@ pub struct Args {
     /// Accept the recipients the run names without being asked (real runs
     /// ask in the terminal before the first frame).
     pub yes: bool,
+    /// Accept that drive mode posts the real mouse pointer and keyboard.
+    pub drive_consent: bool,
 }
 
 pub fn parse_args(args: &[String]) -> Result<Args, String> {
@@ -53,6 +57,7 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
         seconds_given: false,
         listen: false,
         yes: false,
+        drive_consent: false,
     };
     let mut it = args.iter();
     while let Some(flag) = it.next() {
@@ -69,20 +74,23 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
             "--fake" => a.fake = true,
             "--listen" => a.listen = true,
             "--yes" => a.yes = true,
+            "--drive-consent" => a.drive_consent = true,
             "--help" | "-h" => return Err(USAGE.into()),
             other => return Err(format!("unknown argument {other}\n{USAGE}")),
         }
     }
-    // TODO(drive): drive stays refused until (1) a consent flow exists and
-    // (2) the drive fixes from the #55 review have run on a real Windows
-    // desktop: held keys left out of the modifier guard and released on Esc
-    // twice, takeover, a cut-short SendInput and exit (plan::Held,
-    // Input::release_all, Client's Drop); takeover firing while a batch runs
-    // (Client::poll_user before every command); drive points and keys
-    // refused outside the target in Private mode (keys::require_on_target).
-    // All are built and tested with fakes; none has run on Windows yet.
-    if a.mode == Mode::Drive {
-        return Err("drive mode needs the app's consent flow, which this headless client does not have".into());
+    // NOTE: the drive fixes from the #55 review have not yet been verified
+    // on a real Windows desktop: held keys left out of the modifier guard
+    // and released on Esc twice, takeover, a cut-short SendInput and exit
+    // (plan::Held, Input::release_all, Client's Drop); takeover firing while
+    // a batch runs (Client::poll_user before every command); drive points
+    // and keys refused outside the target in Private mode
+    // (keys::require_on_target). All are built and tested with fakes.
+    if a.mode == Mode::Drive && !a.drive_consent {
+        return Err(
+            "drive mode posts real mouse and keyboard input: add --drive-consent to allow it (optionally with --private APP to limit it to one app)"
+                .into(),
+        );
     }
     // Background acts only on a bound app, and only --private binds one: a full
     // screen session would answer every acting line with no_target_app (#1155).
@@ -98,7 +106,7 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
     Ok(a)
 }
 
-pub const USAGE: &str = "usage: --fake [--brain URL] [--text TEXT] [--listen] [--mode dry-run|background|guide] [--private NAME] [--seconds N] [--yes]";
+pub const USAGE: &str = "usage: --fake [--brain URL] [--text TEXT] [--listen] [--mode dry-run|background|guide|drive] [--private NAME] [--seconds N] [--yes] [--drive-consent]";
 
 /// Time limit of a `--listen` run: none unless `--seconds` was given (the
 /// 30 s default of a `--text` run does not apply).
@@ -243,6 +251,7 @@ pub fn run_with_output(
     cfg.owner_token = hooks.owner_token.clone().or_else(|| owner::from_env(&a.brain));
     let verified = cfg.owner_token.is_some();
     cfg.mode = a.mode;
+    cfg.drive_consent = a.mode == Mode::Drive && a.drive_consent;
     if let Some(name) = &a.private {
         // Select once. Capture still checks the bound instance on every frame.
         let display = if cfg.platform.as_deref() == Some("windows") {
@@ -804,6 +813,12 @@ mod tests {
     }
 
     #[test]
+    fn drive_consent_is_a_flag() {
+        assert!(parse_args(&s(&["--drive-consent"])).unwrap().drive_consent);
+        assert!(!parse_args(&s(&[])).unwrap().drive_consent);
+    }
+
+    #[test]
     fn a_refused_request_ends_at_once_with_the_brains_words() {
         use crate::protocol::{encode, ev};
         use crate::transport::mem_pair;
@@ -887,15 +902,42 @@ mod tests {
         check(&["active", "done"], 2, Ok(()), 2);
     }
 
+    const DRIVE_CONSENT: &str = "drive mode posts real mouse and keyboard input: add --drive-consent to allow it (optionally with --private APP to limit it to one app)";
+
     #[test]
-    fn dry_run_is_the_default_and_drive_is_refused() {
+    fn dry_run_is_the_default_and_drive_needs_consent() {
         let a = parse_args(&s(&["--fake", "--text", "hi"])).unwrap();
         assert_eq!(
             (a.mode, a.fake, a.brain.as_str()),
             (Mode::DryRun, true, DEFAULT_BRAIN_URL)
         );
         assert!(parse_args(&s(&["--text", "  "])).is_err());
-        assert!(parse_args(&s(&["--mode", "drive"])).is_err());
+        assert_eq!(parse_args(&s(&["--mode", "drive"])).unwrap_err(), DRIVE_CONSENT);
+        let drive = parse_args(&s(&["--mode", "drive", "--drive-consent"])).unwrap();
+        assert_eq!(
+            (drive.mode, drive.drive_consent, drive.private.as_deref()),
+            (Mode::Drive, true, None)
+        );
+        assert_eq!(
+            parse_args(&s(&["--listen", "--mode", "drive"])).unwrap_err(),
+            DRIVE_CONSENT
+        );
+        let private_listen = parse_args(&s(&[
+            "--listen",
+            "--mode",
+            "drive",
+            "--drive-consent",
+            "--yes",
+            "--private",
+            "notepad",
+        ]))
+        .unwrap();
+        assert!(private_listen.listen && private_listen.yes && private_listen.drive_consent);
+        assert_eq!(private_listen.private.as_deref(), Some("notepad"));
+        let full_listen = parse_args(&s(&["--mode", "drive", "--drive-consent", "--listen"])).unwrap();
+        assert!(full_listen.listen && full_listen.drive_consent && full_listen.private.is_none());
+        assert!(USAGE.contains("--mode dry-run|background|guide|drive"));
+        assert!(USAGE.contains("--drive-consent"));
         assert!(
             parse_args(&s(&["--mode", "background"]))
                 .unwrap_err()
@@ -932,7 +974,6 @@ mod tests {
                 .unwrap_err()
                 .contains("--private")
         );
-        assert!(parse_args(&s(&["--listen", "--mode", "drive"])).is_err());
     }
 
     /// A WebSocket brain that answers `session.create` and then runs `after`
@@ -1255,5 +1296,91 @@ mod tests {
         let mut out = Vec::new();
         wait_while_listening(&mut c, None, 30, || Duration::ZERO, &mut |l| out.push(l)).unwrap();
         assert!(c.stopped());
+    }
+
+    /// A WebSocket brain that records `session.create` and then stays quiet.
+    fn create_brain(created: serde_json::Value) -> (String, std::thread::JoinHandle<serde_json::Value>) {
+        use crate::protocol::{encode, ev};
+        use tungstenite::Message;
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("ws://{}/v1/session", listener.local_addr().unwrap());
+        let handle = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            let mut ws = tungstenite::accept(stream).unwrap();
+            loop {
+                match ws.read() {
+                    Ok(Message::Text(text)) => {
+                        let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+                        if v["type"] == ev::SESSION_CREATE {
+                            ws.send(Message::text(encode(
+                                ev::SESSION_CREATED,
+                                Some("s_1"),
+                                0.0,
+                                1,
+                                &created,
+                            )))
+                            .unwrap();
+                            return v["data"].clone();
+                        }
+                    }
+                    Ok(Message::Close(_)) | Err(_) => panic!("no session.create"),
+                    Ok(_) => {}
+                }
+            }
+        });
+        (url, handle)
+    }
+
+    #[test]
+    fn drive_with_consent_sends_drive_consent_true_on_session_create() {
+        let (url, brain) = create_brain(anthropic_brain());
+        let a = parse_args(&s(&["--brain", &url, "--fake", "--mode", "drive", "--drive-consent"])).unwrap();
+        run_with_output("test", &a, fakes::backends(None).0, RunHooks::fake(), |_| {}).unwrap();
+        let create = brain.join().unwrap();
+        assert_eq!(create["mode"], "drive");
+        assert_eq!(create["drive_consent"], true);
+    }
+
+    #[test]
+    fn drive_without_consent_is_refused_by_the_safety_gate() {
+        use crate::protocol::{encode, ev};
+        use crate::transport::{Incoming, mem_pair};
+        use serde_json::json;
+
+        let (transport, mut brain) = mem_pair();
+        let (backends, h) = fakes::backends(None);
+        let mut cfg = ClientConfig::new("test");
+        cfg.mode = Mode::Drive;
+        cfg.drive_consent = false;
+        let mut c = Client::new(cfg, transport, backends);
+        brain
+            .send_text(encode(
+                ev::SESSION_CREATED,
+                Some("s_1"),
+                0.0,
+                1,
+                &json!({"session": "s_1", "brain": "test"}),
+            ))
+            .unwrap();
+        c.start(Duration::from_secs(1)).unwrap();
+        let Incoming::Text(create) = brain.recv(Duration::from_secs(1)).unwrap().unwrap() else {
+            panic!("no session.create");
+        };
+        let create: serde_json::Value = serde_json::from_str(&create).unwrap();
+        assert_eq!(create["data"]["mode"], "drive");
+        assert_eq!(create["data"]["drive_consent"], false);
+        assert!(c.capture_once().unwrap());
+        while let Ok(Some(_)) = brain.recv(Duration::from_millis(20)) {}
+        let click = json!({"cmds": [{"cmd_id": "c_1", "line": "click 10 10", "frame_seq": 1, "mode": "drive"}]});
+        brain
+            .send_text(encode(ev::COMMANDS, Some("s_1"), 1.0, 2, &click))
+            .unwrap();
+        c.pump(Duration::from_millis(200)).unwrap();
+        assert_eq!(c.results.len(), 1, "{:?}", c.results);
+        assert!(!c.results[0].ok);
+        assert_eq!(c.results[0].error.as_deref(), Some("bad_command: drive needs consent"));
+        assert!(h.posted.borrow().is_empty(), "no input was posted");
     }
 }

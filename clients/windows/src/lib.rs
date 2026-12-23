@@ -48,13 +48,19 @@ pub fn disclosure(a: &Args) -> String {
         Some(name) => format!("only the windows of {name} (Private mode)"),
         None => "your full screen (display 1)".into(),
     };
-    format!(
+    let mut text = format!(
         "Freefall is sharing {what} with the brain at {} until this run ends. \
          Windows draws a yellow border around what is shared. Press Esc twice to stop everything. \
          Esc twice may not reach Freefall while a window running as administrator has focus; \
          click another window first, or close this terminal to stop.",
         a.brain
-    )
+    );
+    if a.mode == freefall_client_core::protocol::Mode::Drive {
+        text.push_str(
+            " drive mode: Freefall moves your real mouse pointer and types real keys on this desktop; Esc twice stops everything.",
+        );
+    }
+    text
 }
 
 /// The binary: `--fake` runs the fake backends on any OS; otherwise the real
@@ -181,6 +187,27 @@ mod tests {
         );
         let private = runner::parse_args(&["--private".to_string(), "notepad".to_string()]).unwrap();
         assert!(disclosure(&private).contains("only the windows of notepad"));
+        assert!(
+            !disclosure(&full).contains("drive mode:"),
+            "today's text stays when the run is not drive"
+        );
+        let drive =
+            runner::parse_args(&["--mode".to_string(), "drive".to_string(), "--drive-consent".to_string()]).unwrap();
+        let drive_text = disclosure(&drive);
+        assert!(drive_text.starts_with(&disclosure(&full)));
+        assert!(drive_text.contains(
+            "drive mode: Freefall moves your real mouse pointer and types real keys on this desktop; Esc twice stops everything."
+        ));
+        let private_drive = runner::parse_args(&[
+            "--mode".to_string(),
+            "drive".to_string(),
+            "--drive-consent".to_string(),
+            "--private".to_string(),
+            "notepad".to_string(),
+        ])
+        .unwrap();
+        assert!(disclosure(&private_drive).contains("only the windows of notepad"));
+        assert!(disclosure(&private_drive).contains("drive mode:"));
     }
 
     #[test]
