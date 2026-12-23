@@ -25,6 +25,7 @@ pub mod brain;
 pub mod frame;
 pub mod hooks;
 pub mod keys;
+pub mod pill;
 pub mod uia;
 pub mod winlist;
 
@@ -109,10 +110,13 @@ fn run_real(a: &Args, print: impl FnMut(String)) -> Result<(), String> {
     // captures and stays connected, so it takes the real backends.
     let result = if a.text.is_none() && !a.listen {
         let backends = fakes::backends(None).0;
-        let hooks = RunHooks {
+        let mut hooks = RunHooks {
             owner_token,
             ..RunHooks::fake()
         };
+        if a.ui {
+            hooks.ui = Some(pill::start()?);
+        }
         runner::run_with_output(CLIENT_NAME, a, backends, hooks, print)
     } else {
         real(a, owner_token, print)
@@ -143,7 +147,7 @@ fn real(a: &Args, owner_token: Option<String>, output: impl FnMut(String)) -> Re
     let target = a.private.as_deref().map(win::find_target).transpose()?;
     let backends = win::backends(target, a.mode == freefall_client_core::protocol::Mode::Background)?;
     let monitor = win::monitor::Monitor::start()?;
-    let hooks = RunHooks {
+    let mut hooks = RunHooks {
         // Unused without --private (full screen binds nothing).
         target: target.unwrap_or(FAKE_TARGET),
         // The session owns the monitor; the hooks come off when it ends.
@@ -151,7 +155,11 @@ fn real(a: &Args, owner_token: Option<String>, output: impl FnMut(String)) -> Re
         // What is shared, printed once the user said yes.
         consent: Some(Gate::terminal(a.yes).sharing(disclosure(a))),
         owner_token,
+        ui: None,
     };
+    if a.ui {
+        hooks.ui = Some(pill::start()?);
+    }
     runner::run_with_output(CLIENT_NAME, a, backends, hooks, output)
 }
 
@@ -162,6 +170,7 @@ fn real(a: &Args, owner_token: Option<String>, _: impl FnMut(String)) -> Result<
         user_events: Box::new(Vec::new),
         consent: Some(Gate::terminal(a.yes)),
         owner_token,
+        ui: None,
     };
     Err("the real Windows backends run on Windows only; use --fake here".into())
 }

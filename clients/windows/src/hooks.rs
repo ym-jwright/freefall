@@ -47,14 +47,14 @@ pub fn pumped(get_message: i32) -> Pumped {
 }
 
 /// When the hook thread dies, Esc twice can no longer be seen: the session
-/// stops as if the user pressed it (fail-safe), and the run ends.
-pub fn hooks_lost(t: f64) -> [UserEvent; 2] {
+/// takes control and then disconnects (fail-safe), and the run ends.
+pub fn hooks_lost(t: f64) -> [UserEvent; 4] {
     let esc = |t| UserEvent {
         kind: UserEventKind::KeyDown { escape: true },
         tag: 0,
         t,
     };
-    [esc(t), esc(t + 0.01)]
+    [esc(t), esc(t + 0.01), esc(t + 0.02), esc(t + 0.03)]
 }
 
 /// Input that stops a typed line in drive mode: a key or button press or a
@@ -111,7 +111,10 @@ mod tests {
         let mut a = InputArbiter::new();
         let esc = |t| keyboard(WM_KEYDOWN, VK_ESCAPE, 0, t).unwrap();
         assert_eq!(a.observe(esc(0.0), true), Decision::Interrupt);
-        assert_eq!(a.observe(esc(0.4), true), Decision::KillAll);
+        assert_eq!(a.observe(esc(0.4), true), Decision::TakeControl);
+        a.set_in_control(true);
+        assert_eq!(a.observe(esc(0.6), true), Decision::Ignore);
+        assert_eq!(a.observe(esc(0.8), true), Decision::KillAll);
         // The agent's own Esc (tagged) never counts toward Esc twice.
         let mut a = InputArbiter::new();
         let ours = |t| keyboard(WM_KEYDOWN, VK_ESCAPE, EXTRA_INFO, t).unwrap();
@@ -126,8 +129,16 @@ mod tests {
         assert_eq!(pumped(0), Pumped::Quit);
         assert_eq!(pumped(-1), Pumped::Failed, "-1 is an error, not a message");
         let mut a = InputArbiter::new();
-        let d: Vec<Decision> = hooks_lost(5.0).into_iter().map(|e| a.observe(e, false)).collect();
-        assert_eq!(d.last(), Some(&Decision::KillAll), "losing the hooks stops the session");
+        let events = hooks_lost(5.0);
+        assert_eq!(a.observe(events[0], false), Decision::Ignore);
+        assert_eq!(a.observe(events[1], false), Decision::TakeControl);
+        a.set_in_control(true);
+        assert_eq!(a.observe(events[2], false), Decision::Ignore);
+        assert_eq!(
+            a.observe(events[3], false),
+            Decision::KillAll,
+            "losing the hooks stops the session"
+        );
     }
 
     #[test]

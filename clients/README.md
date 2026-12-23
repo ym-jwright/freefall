@@ -35,9 +35,10 @@ Modes: dry-run (the default), background (needs `--private`: it acts only on
 the bound app), guide (explain, point and draw; the client refuses every
 acting command itself) and drive (real mouse and keyboard on the whole
 screen unless `--private APP` is given; needs `--drive-consent`, an explicit
-acceptance like `--yes`. Esc twice stops and releases anything held.
-Headless confirmations are still denied, so gated sends, deletes and
-payments are refused).
+acceptance like `--yes`. Esc twice takes control and releases anything held;
+Esc twice again disconnects.
+Headless confirmations are denied unless the Windows `--ui` pill is on, so
+gated sends, deletes and payments are refused without it).
 
 ## Linux client
 
@@ -49,8 +50,9 @@ freefall-linux [--brain URL] [--text TEXT] [--listen] [--mode dry-run|background
 `--listen` connects like a run with `--text`, sends the first frame, then stays
 connected: frames keep going out about every second, brain commands and
 queries are answered, and no task is submitted. Use it so `freefall mcp` can
-attach to this idle session (the brain needs exactly one client). Stop with
-Esc twice, or with `--seconds N`. Without `--seconds` there is no time limit.
+attach to this idle session (the brain needs exactly one client). Esc twice
+takes control; Esc twice again disconnects. `--seconds N` also ends it.
+Without `--seconds` there is no time limit.
 `--text` and `--listen` together are a usage error.
 
 Screenshots are scaled down by a whole factor to at most 1920 px wide.

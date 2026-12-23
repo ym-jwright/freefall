@@ -3,7 +3,7 @@
 //!
 //! Defaults are the safe ones: dry-run mode (plan, post nothing), full-screen
 //! capture unless the user picks Private mode, confirmations denied by a
-//! client without UI, Esc twice stops everything.
+//! client without UI, Esc twice takes control (Esc twice again disconnects).
 
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
@@ -87,6 +87,23 @@ pub type UserMonitor = Box<dyn FnMut() -> Vec<UserEvent>>;
 
 const KEEP_FRAMES: usize = 16;
 const KEEP_TABLES: usize = 8;
+/// Leave this much of the brain's countdown so a late click still answers
+/// before the brain gives up.
+const CONFIRM_MARGIN_S: f64 = 3.0;
+
+/// A `confirm.request` the pill has not answered yet.
+#[derive(Debug, Clone)]
+pub struct PendingConfirm {
+    pub confirm_id: String,
+    pub summary: String,
+    pub deadline: Instant,
+}
+
+impl PendingConfirm {
+    pub fn seconds_left(&self) -> f64 {
+        self.deadline.saturating_duration_since(Instant::now()).as_secs_f64()
+    }
+}
 
 const POINTER_REFUSAL_HINT: &str =
     "Background pointer input refused. Check that the requested point is inside the target window and unobstructed.";
@@ -140,6 +157,10 @@ pub struct Client<T: Transport> {
     /// Results not sent yet.
     finished: Vec<CommandResult>,
     stopped: bool,
+    /// Esc twice (or the pill): the agent is paused, the session stays open.
+    in_control: bool,
+    /// `ConfirmPolicy::Ask`: waiting for the pill.
+    pending_confirm: Option<PendingConfirm>,
     /// The OS user-input monitor (low-level hooks on Windows), polled between
     /// brain messages and before every command, so takeover and Esc twice
     /// fire while a batch runs.
@@ -174,6 +195,8 @@ impl<T: Transport> Client<T> {
             wake: None,
             finished: Vec::new(),
             stopped: false,
+            in_control: false,
+            pending_confirm: None,
             monitor: None,
             log: Vec::new(),
             said: Vec::new(),
@@ -189,6 +212,18 @@ impl<T: Transport> Client<T> {
 
     pub fn stopped(&self) -> bool {
         self.stopped
+    }
+
+    pub fn in_control(&self) -> bool {
+        self.in_control
+    }
+
+    pub fn pending_confirm(&self) -> Option<&PendingConfirm> {
+        self.pending_confirm.as_ref()
+    }
+
+    pub fn label(&self) -> Option<&str> {
+        self.labels.last().map(String::as_str)
     }
 
     fn send(&mut self, kind: &str, data: &impl Serialize) -> Result<(), String> {
@@ -292,7 +327,7 @@ impl<T: Transport> Client<T> {
     /// Capture and send one frame if the scope allows it, then the target's
     /// element table (Private mode). Returns whether a frame was sent.
     pub fn capture_once(&mut self) -> Result<bool, String> {
-        if self.stopped || self.guard.tripped().is_some() {
+        if self.stopped || self.in_control || self.guard.tripped().is_some() {
             return Ok(false);
         }
         // Live layout first (#748): bounds, windows and input must agree
@@ -393,8 +428,12 @@ impl<T: Transport> Client<T> {
     /// Receive and handle at most one message, and carry on after a `wait`
     /// that is over. Returns early when a `wait` ends before `timeout`.
     pub fn pump(&mut self, timeout: Duration) -> Result<Option<BrainEvent>, String> {
+        self.expire_confirm()?;
         let left = |t: Instant| t.saturating_duration_since(Instant::now());
         let timeout = self.wake.map_or(timeout, |t| timeout.min(left(t)));
+        let timeout = self.pending_confirm.as_ref().map_or(timeout, |p| {
+            timeout.min(p.deadline.saturating_duration_since(Instant::now()))
+        });
         let text = match self.t.recv(timeout)? {
             // Only when nothing has arrived: a stop already sent comes first.
             None => return self.run_queue().map(|_| None),
@@ -423,20 +462,22 @@ impl<T: Transport> Client<T> {
             BrainEvent::Say(s) => self.said.push(s.text.clone()),
             BrainEvent::Error(e) => self.log.push(format!("brain error {}: {}", e.code, e.message)),
             BrainEvent::Commands(c) => {
-                self.queue.extend(c.cmds.iter().cloned());
-                self.run_queue()?;
+                if self.in_control {
+                    let at = self.now();
+                    self.finished.extend(c.cmds.iter().map(|cmd| CommandResult {
+                        cmd_id: cmd.cmd_id.clone(),
+                        ok: false,
+                        at,
+                        error: Some("bad_command: paused: you have control".into()),
+                        observed: None,
+                    }));
+                    self.send_results()?;
+                } else {
+                    self.queue.extend(c.cmds.iter().cloned());
+                    self.run_queue()?;
+                }
             }
-            BrainEvent::ConfirmRequest(r) => {
-                let approved = self.cfg.confirm == ConfirmPolicy::Approve && !self.stopped;
-                self.log.push(format!("confirm {:?}: {}", approved, r.summary));
-                self.send(
-                    ev::CONFIRM_REPLY,
-                    &ConfirmReply {
-                        confirm_id: r.confirm_id.clone(),
-                        approved,
-                    },
-                )?;
-            }
+            BrainEvent::ConfirmRequest(r) => self.on_confirm(r)?,
             BrainEvent::AxQuery(q) => {
                 // Only the bound target's elements; without one, nothing (no other app is read).
                 let (elements, frame) = match (self.binding(), self.frames.back().map(|(_, m)| *m)) {
@@ -471,7 +512,7 @@ impl<T: Transport> Client<T> {
         while let Some(c) = self.queue.front().cloned() {
             // The user moves first: a takeover or Esc twice since the last
             // command NACKs the rest, which then never run.
-            if self.poll_user()? != Decision::Ignore {
+            if self.poll_user()? != Decision::Ignore || self.in_control {
                 break;
             }
             if let Ok(Line::Wait { ms }) = lines::parse(&c.line)
@@ -523,6 +564,9 @@ impl<T: Transport> Client<T> {
     fn run(&mut self, c: &WireCommand) -> Result<Value, String> {
         if self.stopped {
             return Err("bad_command: stopped by the user".into());
+        }
+        if self.in_control {
+            return Err("bad_command: paused: you have control".into());
         }
         let line = lines::parse(&c.line).map_err(|e| format!("bad_command: {e}"))?;
         if !line.posts_input() {
@@ -612,18 +656,24 @@ impl<T: Transport> Client<T> {
     }
 
     /// Feed everything the user did since the last poll to the session.
-    /// Returns the strongest decision (KillAll over Interrupt over Ignore).
+    /// Returns the strongest decision (KillAll over TakeControl over Interrupt
+    /// over Ignore).
     pub fn poll_user(&mut self) -> Result<Decision, String> {
         let events = match self.monitor.as_mut() {
             Some(m) => m(),
             None => return Ok(Decision::Ignore),
         };
+        let rank = |d: Decision| match d {
+            Decision::Ignore => 0,
+            Decision::Interrupt => 1,
+            Decision::TakeControl => 2,
+            Decision::KillAll => 3,
+        };
         let mut strongest = Decision::Ignore;
         for e in events {
-            match self.on_user_event(e)? {
-                Decision::KillAll => strongest = Decision::KillAll,
-                Decision::Interrupt if strongest == Decision::Ignore => strongest = Decision::Interrupt,
-                _ => {}
+            let d = self.on_user_event(e)?;
+            if rank(d) > rank(strongest) {
+                strongest = d;
             }
         }
         Ok(strongest)
@@ -716,8 +766,9 @@ impl<T: Transport> Client<T> {
         Ok(json!({ "via": via, "element": read_back }))
     }
 
-    /// Feed one user input event from the OS monitor. Esc twice stops the
-    /// session for good; other user input NACKs what is in flight.
+    /// Feed one user input event from the OS monitor. Esc twice takes
+    /// control (the session stays open); Esc twice again disconnects. Other
+    /// user input NACKs what is in flight.
     ///
     /// Takeover follows the macOS client: it applies while commands are in
     /// flight or the agent holds a key or button, and not in background or
@@ -727,14 +778,61 @@ impl<T: Transport> Client<T> {
         let interrupts = !matches!(self.cfg.mode, Mode::Background | Mode::Guide);
         let busy = interrupts && (!self.queue.is_empty() || !self.b.input.held().is_empty());
         let d = self.arbiter.observe(e, busy);
-        let scope = match d {
-            Decision::Ignore => return Ok(d),
-            Decision::Interrupt => NackScope::UserInput,
-            Decision::KillAll => {
-                self.stopped = true;
-                NackScope::Escape
+        match d {
+            Decision::Ignore => Ok(d),
+            Decision::TakeControl => {
+                self.take_control()?;
+                Ok(d)
             }
-        };
+            Decision::KillAll => {
+                self.disconnect()?;
+                Ok(d)
+            }
+            Decision::Interrupt => {
+                self.interrupt(NackScope::UserInput, "bad_command: interrupted by the user")?;
+                Ok(d)
+            }
+        }
+    }
+
+    /// Same as Esc twice while the agent is running: pause, keep the session.
+    pub fn take_control(&mut self) -> Result<(), String> {
+        if self.stopped || self.in_control {
+            return Ok(());
+        }
+        self.in_control = true;
+        self.arbiter.set_in_control(true);
+        self.deny_pending("confirm denied: you have control")?;
+        self.interrupt(
+            NackScope::Escape,
+            "bad_command: you have control (Esc twice again disconnects)",
+        )
+    }
+
+    /// Give the agent control back. Capture resumes on the next `capture_once`.
+    /// Tasks the brain already stopped are not resumed.
+    pub fn give_back_control(&mut self) -> Result<(), String> {
+        if !self.in_control {
+            return Ok(());
+        }
+        self.in_control = false;
+        self.arbiter.set_in_control(false);
+        Ok(())
+    }
+
+    /// Same as Esc twice while the user has control: end the session.
+    pub fn disconnect(&mut self) -> Result<(), String> {
+        if self.stopped {
+            return Ok(());
+        }
+        self.stopped = true;
+        self.in_control = false;
+        self.arbiter.set_in_control(false);
+        self.deny_pending("confirm denied: you have control")?;
+        self.interrupt(NackScope::Escape, "bad_command: interrupted by the user")
+    }
+
+    fn interrupt(&mut self, scope: NackScope, error: &str) -> Result<(), String> {
         let released = self.release_input();
         self.wake = None;
         let cmd_ids: Vec<String> = self.queue.drain(..).map(|c| c.cmd_id).collect();
@@ -743,7 +841,7 @@ impl<T: Transport> Client<T> {
             cmd_id: id.clone(),
             ok: false,
             at,
-            error: Some("bad_command: interrupted by the user".into()),
+            error: Some(error.into()),
             observed: None,
         }));
         let nack = InputNack {
@@ -752,8 +850,74 @@ impl<T: Transport> Client<T> {
             released,
         };
         self.send(ev::INPUT_NACK, &nack)?;
-        self.send_results()?;
-        Ok(d)
+        self.send_results()
+    }
+
+    fn on_confirm(&mut self, r: &ConfirmRequest) -> Result<(), String> {
+        if self.in_control {
+            self.log.push("confirm denied: you have control".into());
+            return self.reply_confirm(&r.confirm_id, false, &r.summary);
+        }
+        if self.pending_confirm.is_some() {
+            // One confirmation at a time: answer the new one deny, keep the pending reply.
+            return self.reply_confirm(&r.confirm_id, false, &r.summary);
+        }
+        match self.cfg.confirm {
+            ConfirmPolicy::Ask if !self.stopped => {
+                let wait = (r.countdown_s - CONFIRM_MARGIN_S).max(0.0);
+                self.pending_confirm = Some(PendingConfirm {
+                    confirm_id: r.confirm_id.clone(),
+                    summary: r.summary.clone(),
+                    deadline: Instant::now() + Duration::from_secs_f64(wait),
+                });
+                Ok(())
+            }
+            _ => {
+                let approved = self.cfg.confirm == ConfirmPolicy::Approve && !self.stopped;
+                self.reply_confirm(&r.confirm_id, approved, &r.summary)
+            }
+        }
+    }
+
+    fn reply_confirm(&mut self, confirm_id: &str, approved: bool, summary: &str) -> Result<(), String> {
+        self.log.push(format!("confirm {approved:?}: {summary}"));
+        self.send(
+            ev::CONFIRM_REPLY,
+            &ConfirmReply {
+                confirm_id: confirm_id.to_string(),
+                approved,
+            },
+        )
+    }
+
+    /// Answer the pending confirmation. A second call while nothing is pending
+    /// does nothing (never double-sends).
+    pub fn resolve_confirm(&mut self, approved: bool) -> Result<(), String> {
+        let Some(p) = self.pending_confirm.take() else {
+            return Ok(());
+        };
+        self.reply_confirm(&p.confirm_id, approved, &p.summary)
+    }
+
+    /// Auto-deny a confirmation the pill did not answer in time.
+    pub fn expire_confirm(&mut self) -> Result<(), String> {
+        let Some(p) = &self.pending_confirm else {
+            return Ok(());
+        };
+        if Instant::now() < p.deadline {
+            return Ok(());
+        }
+        let p = self.pending_confirm.take().expect("pending");
+        self.log.push("confirm denied: no answer from the pill".into());
+        self.reply_confirm(&p.confirm_id, false, &p.summary)
+    }
+
+    fn deny_pending(&mut self, why: &str) -> Result<(), String> {
+        let Some(p) = self.pending_confirm.take() else {
+            return Ok(());
+        };
+        self.log.push(why.into());
+        self.reply_confirm(&p.confirm_id, false, &p.summary)
     }
 
     /// `client.state` with the pointer and held keys. `frontmost` is the

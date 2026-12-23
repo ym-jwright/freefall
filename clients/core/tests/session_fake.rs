@@ -334,7 +334,7 @@ fn private_capture_stops_for_good_when_the_pid_is_reused() {
 }
 
 #[test]
-fn escape_twice_nacks_and_stops_every_later_command() {
+fn escape_twice_takes_control_and_a_second_pair_disconnects() {
     let (mut c, mut brain, h) = session(Mode::Background, true);
     c.capture_once().unwrap();
     while !brain.idle() {}
@@ -344,20 +344,35 @@ fn escape_twice_nacks_and_stops_every_later_command() {
         t,
     };
     assert_eq!(c.on_user_event(esc(1.0)).unwrap(), Decision::Ignore);
-    assert_eq!(c.on_user_event(esc(1.4)).unwrap(), Decision::KillAll);
+    assert_eq!(c.on_user_event(esc(1.4)).unwrap(), Decision::TakeControl);
     assert_eq!(
         brain.expect("computer.input.nack"),
         json!({"scope": "escape", "cmd_ids": [], "released": []})
     );
-    assert!(c.stopped());
+    assert!(!c.stopped());
+    assert!(c.in_control());
     let r = command(
         &mut brain,
         &mut c,
         json!([{"cmd_id": "c1", "line": "click 10 10", "frame_seq": 1, "mode": "background"}]),
     );
     assert_eq!(r[0]["ok"], json!(false));
+    assert_eq!(r[0]["error"], json!("bad_command: paused: you have control"));
     assert!(h.posted.borrow().is_empty());
-    assert!(!c.capture_once().unwrap());
+    assert!(!c.capture_once().unwrap(), "no frames while the user has control");
+    assert!(brain.idle());
+    c.give_back_control().unwrap();
+    assert!(!c.in_control());
+    assert!(c.capture_once().unwrap());
+    while !brain.idle() {}
+    c.on_user_event(esc(2.0)).unwrap();
+    assert_eq!(c.on_user_event(esc(2.3)).unwrap(), Decision::TakeControl);
+    brain.expect("computer.input.nack");
+    c.on_user_event(esc(3.0)).unwrap();
+    assert_eq!(c.on_user_event(esc(3.3)).unwrap(), Decision::KillAll);
+    assert_eq!(brain.expect("computer.input.nack")["scope"], json!("escape"));
+    assert!(c.stopped());
+    assert!(!c.in_control());
 }
 
 #[test]
@@ -633,8 +648,9 @@ fn escape_twice_releases_what_the_agent_holds() {
     let first = brain.expect("computer.input.nack");
     assert_eq!(first["scope"], json!("user-input"));
     assert_eq!(first["released"], json!(["control", "mouse_left"]));
-    assert_eq!(c.on_user_event(esc(1.3)).unwrap(), Decision::KillAll);
+    assert_eq!(c.on_user_event(esc(1.3)).unwrap(), Decision::TakeControl);
     assert_eq!(brain.expect("computer.input.nack")["scope"], json!("escape"));
+    assert!(c.in_control() && !c.stopped());
     assert!(h.held.borrow().is_empty());
     let posted = h.posted.borrow();
     let tail: Vec<String> = posted.iter().rev().take(2).map(|(_, e)| e.to_string()).collect();
@@ -716,8 +732,8 @@ fn takeover_fires_while_a_batch_runs_and_the_rest_never_runs() {
 }
 
 #[test]
-fn escape_twice_mid_batch_stops_before_the_next_command_in_any_mode() {
-    // Background: takeover is off, Esc twice still stops the batch at once.
+fn escape_twice_mid_batch_pauses_before_the_next_command_in_any_mode() {
+    // Background: takeover is off, Esc twice still pauses the batch at once.
     let (mut c, mut brain, h) = session(Mode::Background, true);
     c.capture_once().unwrap();
     while !brain.idle() {}
@@ -740,11 +756,15 @@ fn escape_twice_mid_batch_stops_before_the_next_command_in_any_mode() {
         results.iter().map(|r| r["ok"].as_bool().unwrap()).collect::<Vec<_>>(),
         [true, false, false]
     );
-    assert!(c.stopped());
+    assert_eq!(
+        results[1]["error"],
+        json!("bad_command: you have control (Esc twice again disconnects)")
+    );
+    assert!(c.in_control() && !c.stopped());
     assert_eq!(h.posted.borrow().len(), 3, "only c1's move, down and up");
-    // Every later batch is refused.
+    // Every later batch is refused while the user has control.
     let r = command(&mut brain, &mut c, json!([bg("c4", 40)]));
-    assert_eq!(r[0]["error"], json!("bad_command: stopped by the user"));
+    assert_eq!(r[0]["error"], json!("bad_command: paused: you have control"));
     assert_eq!(h.posted.borrow().len(), 3);
 }
 
@@ -780,8 +800,8 @@ fn background_mode_never_takes_over_but_esc_twice_still_stops() {
     );
     assert_eq!(h.posted.borrow().len(), 6);
     c.set_user_monitor(monitor(vec![vec![esc(2.0), esc(2.2)]]));
-    assert_eq!(c.poll_user().unwrap(), Decision::KillAll);
-    assert!(c.stopped());
+    assert_eq!(c.poll_user().unwrap(), Decision::TakeControl);
+    assert!(c.in_control() && !c.stopped());
 }
 
 #[test]
@@ -1041,4 +1061,92 @@ fn off_target_window_hints_stay_gated_to_exact_windows_background_post_failures(
     );
     assert_eq!(r[0]["error"], "no_target_app");
     assert!(c.refusal_hints().next().is_none());
+}
+
+#[test]
+fn take_control_nacks_releases_and_refuses_later_work() {
+    let (mut c, mut brain, h) = drive_session();
+    let r = command(&mut brain, &mut c, json!([cmd("c1", "hold control")]));
+    assert_eq!(r[0]["ok"], json!(true));
+    assert_eq!(h.held.borrow().names(), ["control"]);
+    c.take_control().unwrap();
+    let nack = brain.expect("computer.input.nack");
+    assert_eq!(nack["scope"], json!("escape"));
+    assert_eq!(nack["released"], json!(["control"]));
+    assert!(c.in_control() && !c.stopped());
+    assert!(h.held.borrow().is_empty());
+    let r = command(&mut brain, &mut c, json!([cmd("c2", "press a")]));
+    assert_eq!(r[0]["error"], json!("bad_command: paused: you have control"));
+    assert!(!c.capture_once().unwrap());
+    brain.say(
+        "confirm.request",
+        json!({"confirm_id": "k1", "summary": "send it", "countdown_s": 60}),
+    );
+    c.pump(T).unwrap();
+    assert_eq!(
+        brain.expect("confirm.reply"),
+        json!({"confirm_id": "k1", "approved": false})
+    );
+    assert!(c.log.iter().any(|l| l == "confirm denied: you have control"));
+    c.give_back_control().unwrap();
+    assert!(c.capture_once().unwrap());
+    while !brain.idle() {}
+    c.disconnect().unwrap();
+    assert!(c.stopped());
+    assert_eq!(brain.expect("computer.input.nack")["scope"], json!("escape"));
+}
+
+#[test]
+fn confirm_ask_waits_for_the_pill_then_expires() {
+    let (client_end, brain_end) = mem_pair();
+    let (backends, _) = fakes::backends(None);
+    let mut cfg = ClientConfig::new("freefall-test/0.1");
+    cfg.confirm = ConfirmPolicy::Ask;
+    let mut brain = Brain(brain_end);
+    brain.say("session.created", json!({"session": "s_1", "brain": "freefall/0.2"}));
+    let mut c = Client::new(cfg, client_end, backends);
+    c.start(Duration::from_secs(1)).unwrap();
+    brain.expect("session.create");
+
+    brain.say(
+        "confirm.request",
+        json!({"confirm_id": "k1", "summary": "send it", "countdown_s": 60}),
+    );
+    c.pump(T).unwrap();
+    assert!(brain.idle(), "Ask does not reply at once");
+    assert_eq!(c.pending_confirm().unwrap().summary, "send it");
+    c.resolve_confirm(true).unwrap();
+    assert_eq!(
+        brain.expect("confirm.reply"),
+        json!({"confirm_id": "k1", "approved": true})
+    );
+    assert!(c.pending_confirm().is_none());
+    c.resolve_confirm(false).unwrap();
+    assert!(brain.idle(), "a second resolve does not double-send");
+    assert!(c.log.iter().any(|l| l == "confirm true: send it"));
+
+    brain.say(
+        "confirm.request",
+        json!({"confirm_id": "k2", "summary": "delete it", "countdown_s": 60}),
+    );
+    c.pump(T).unwrap();
+    c.resolve_confirm(false).unwrap();
+    assert_eq!(
+        brain.expect("confirm.reply"),
+        json!({"confirm_id": "k2", "approved": false})
+    );
+
+    // countdown 3s minus the 3s margin: already due, next pump auto-denies.
+    brain.say(
+        "confirm.request",
+        json!({"confirm_id": "k3", "summary": "pay", "countdown_s": 3.0}),
+    );
+    c.pump(T).unwrap();
+    c.pump(T).unwrap();
+    assert_eq!(
+        brain.expect("confirm.reply"),
+        json!({"confirm_id": "k3", "approved": false})
+    );
+    assert!(c.log.iter().any(|l| l == "confirm denied: no answer from the pill"));
+    assert!(c.log.iter().any(|l| l == "confirm false: pay"));
 }

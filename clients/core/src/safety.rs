@@ -1,6 +1,7 @@
-//! Client-side safety: Esc twice stops everything, user input interrupts the
-//! agent, the session mode gates every command, and confirmations default to
-//! deny. Mirrors `KillSwitch` and `InputArbiter` in the Swift client.
+//! Client-side safety: Esc twice takes control (a second Esc twice ends the
+//! session), user input interrupts the agent, the session mode gates every
+//! command, and confirmations default to deny. Mirrors `KillSwitch` and
+//! `InputArbiter` in the Swift client.
 
 use crate::protocol::Mode;
 
@@ -35,7 +36,6 @@ impl KillSwitch {
             && t - last >= 0.0
             && t - last <= self.window_s
         {
-            self.trigger("Esc pressed twice");
             self.last_escape = None;
             return true;
         }
@@ -49,6 +49,10 @@ impl KillSwitch {
     }
     pub fn reset(&mut self) {
         self.reason = None;
+        self.last_escape = None;
+    }
+    /// Drop a half-finished Esc so the next press starts a new pair.
+    pub fn clear_escape(&mut self) {
         self.last_escape = None;
     }
 }
@@ -76,7 +80,9 @@ pub enum Decision {
     Ignore,
     /// The user took over: NACK pending commands, release held input.
     Interrupt,
-    /// Esc twice: stop everything, end Live, release everything.
+    /// Esc twice: pause the agent, keep the session connected.
+    TakeControl,
+    /// Esc twice while the user has control: stop everything, end the session.
     KillAll,
 }
 
@@ -84,6 +90,7 @@ pub enum Decision {
 pub struct InputArbiter {
     pub kill: KillSwitch,
     moves: Vec<f64>,
+    in_control: bool,
 }
 
 impl InputArbiter {
@@ -91,7 +98,16 @@ impl InputArbiter {
         InputArbiter {
             kill: KillSwitch::new(),
             moves: Vec::new(),
+            in_control: false,
         }
+    }
+    pub fn in_control(&self) -> bool {
+        self.in_control
+    }
+    pub fn set_in_control(&mut self, in_control: bool) {
+        self.in_control = in_control;
+        self.kill.clear_escape();
+        self.moves.clear();
     }
     pub fn observe(&mut self, e: UserEvent, agent_busy: bool) -> Decision {
         if e.tag == EVENT_TAG {
@@ -99,7 +115,14 @@ impl InputArbiter {
         }
         if let UserEventKind::KeyDown { escape: true } = e.kind {
             if self.kill.on_escape(e.t) {
-                return Decision::KillAll;
+                if self.in_control {
+                    self.kill.trigger("Esc pressed twice");
+                    return Decision::KillAll;
+                }
+                return Decision::TakeControl;
+            }
+            if self.in_control {
+                return Decision::Ignore;
             }
             return if agent_busy {
                 Decision::Interrupt
@@ -107,7 +130,8 @@ impl InputArbiter {
                 Decision::Ignore
             };
         }
-        if !agent_busy {
+        // While the user has control nothing the agent would do is running.
+        if self.in_control || !agent_busy {
             return Decision::Ignore;
         }
         match e.kind {
@@ -126,12 +150,14 @@ impl InputArbiter {
     }
 }
 
-/// What a client without UI answers to `confirm.request`.
+/// What a client answers to `confirm.request`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ConfirmPolicy {
     #[default]
     Deny,
     Approve,
+    /// Wait for the pill (or another UI) to approve or deny.
+    Ask,
 }
 
 /// May a command with `cmd_mode` run in a session in `session_mode`?
@@ -171,12 +197,43 @@ mod tests {
     }
 
     #[test]
-    fn escape_twice_within_a_second_kills() {
+    fn escape_twice_within_a_second_takes_control_then_kills() {
         let mut a = InputArbiter::new();
         assert_eq!(a.observe(key(true, 0.0), false), Decision::Ignore);
         assert_eq!(a.observe(key(true, 1.5), false), Decision::Ignore); // too slow: starts again
-        assert_eq!(a.observe(key(true, 2.2), true), Decision::KillAll);
+        assert_eq!(a.observe(key(true, 2.2), true), Decision::TakeControl);
+        assert!(!a.kill.stopped());
+        a.set_in_control(true);
+        assert_eq!(a.observe(key(true, 3.0), false), Decision::Ignore); // single Esc while in control
+        assert_eq!(a.observe(key(false, 3.1), true), Decision::Ignore);
+        assert_eq!(a.observe(key(true, 4.2), false), Decision::Ignore); // too slow: starts a new pair
+        assert_eq!(a.observe(key(true, 4.5), false), Decision::KillAll);
         assert!(a.kill.stopped());
+    }
+
+    #[test]
+    fn while_in_control_other_user_events_are_ignored() {
+        let mut a = InputArbiter::new();
+        a.set_in_control(true);
+        assert_eq!(
+            a.observe(
+                UserEvent {
+                    kind: UserEventKind::MouseDown,
+                    tag: 0,
+                    t: 0.1
+                },
+                true
+            ),
+            Decision::Ignore
+        );
+        let mv = |t| UserEvent {
+            kind: UserEventKind::MouseMove,
+            tag: 0,
+            t,
+        };
+        assert_eq!(a.observe(mv(1.0), true), Decision::Ignore);
+        assert_eq!(a.observe(mv(1.1), true), Decision::Ignore);
+        assert_eq!(a.observe(mv(1.2), true), Decision::Ignore);
     }
 
     #[test]

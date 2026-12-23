@@ -268,9 +268,14 @@ fn the_runner_stops_on_escape_twice_from_the_monitor() {
         target: freefall_client_core::runner::FAKE_TARGET,
         consent: None,
         owner_token: None,
+        ui: None,
         user_events: Box::new(move || {
             polls += 1;
-            if polls == 2 { vec![esc(1.0), esc(1.3)] } else { vec![] }
+            if polls == 2 {
+                vec![esc(1.0), esc(1.3), esc(1.6), esc(1.9)]
+            } else {
+                vec![]
+            }
         }),
     };
     let out = freefall_client_core::runner::run_with("freefall-test/0.1", &a, fakes::backends(None).0, hooks).unwrap();

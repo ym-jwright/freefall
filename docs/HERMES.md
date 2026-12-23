@@ -98,7 +98,7 @@ A user unit cannot bind a privileged port; 8765 is fine.
 | `dry-run` | Default. Plans and reports; posts no input. |
 | `background` | Acts only on the app bound with `--private`. The pointer stays put. Required for Hermes to click and type in one app. |
 | `guide` | Explains, points and draws. The client refuses acting commands. |
-| `drive` | Real pointer and keyboard, after `--drive-consent`. Whole screen unless `--private APP` is given. Esc twice stops and releases anything held. Headless confirmations are still denied, so gated sends, deletes and payments are refused. |
+| `drive` | Real pointer and keyboard, after `--drive-consent`. Whole screen unless `--private APP` is given. Esc twice takes control (session stays connected, capture pauses, commands are refused); Esc twice again disconnects. Headless confirmations are denied unless the Windows `--ui` pill is on, so gated sends, deletes and payments are refused without it. |
 
 Drive is available from the headless clients with `--mode drive --drive-consent`. `--drive-consent` is a real acceptance, like `--yes`: it is the user's explicit permission for Freefall to move the real mouse and type real keys. `--private` stays optional; full screen is the default scope. Test drive mode live on Windows before relying on it: the drive fixes in the client are built and tested with fakes and have not yet been verified on a real Windows desktop (the NOTE in `clients/core/src/runner.rs`). Switch mode while idle with MCP `freefall_set_mode`.
 
@@ -177,8 +177,10 @@ freefall-windows --listen --mode background --private EXE --brain ws://HOST:8765
 A drive listener, when you want the real pointer and keyboard (whole screen unless `--private APP` is given):
 
 ```text
-freefall-windows --listen --mode drive --drive-consent --yes --brain ws://HOST:8765/v1/session
+freefall-windows --brain ws://HOST:8765/v1/session --mode drive --drive-consent --listen --yes --ui
 ```
+
+`--ui` is Windows-only. It shows a small always-on-top pill that is not captured: Listening / Working / You have control / Waiting for approval, Give control back, Disconnect, and Approve / Deny for safety confirmations. Without `--ui`, the headless client answers every confirmation with deny. Esc twice takes control; Esc twice again disconnects.
 
 ### Linux client
 
@@ -193,7 +195,7 @@ cargo build --locked --release --manifest-path clients/Cargo.toml -p freefall-li
 
 ### What `--listen` does
 
-`--listen` connects, sends the first frame, and stays connected **without submitting a task**. Frames go out about every second so `freefall mcp` can observe and act on this session. There is no time limit unless you pass `--seconds N`. `--text` with `--listen` is refused. Esc twice stops the client. Without `--listen` and without `--text`, the client only checks the connection and sends no frame.
+`--listen` connects, sends the first frame, and stays connected **without submitting a task**. Frames go out about every second so `freefall mcp` can observe and act on this session. There is no time limit unless you pass `--seconds N`. `--text` with `--listen` is refused. Esc twice takes control (the session stays connected, capture pauses, commands are refused); Esc twice again disconnects. Without `--listen` and without `--text`, the client only checks the connection and sends no frame.
 
 `--private APP` binds **one** app. Background mode requires it: a full-screen session has no target, so acting commands fail. Private capture sends that app's windows only (the rest of the frame is black).
 
@@ -206,10 +208,10 @@ A source-built client that this launch did not start prints `brain not verified:
 - The session WebSocket has **no authentication**. Anyone who can open `ws://HOST:8765/v1/session` can attach as the client. Binding `0.0.0.0` (the LAN) is only for a trusted network, or behind a host firewall that allows 8765 from the desktop and from nowhere else. Prefer `127.0.0.1` when Hermes, the brain and the desktop share a machine. Use an SSH tunnel if the path is not trusted.
 - Plain `ws://` is accepted only for loopback and private or link-local addresses. Public addresses are refused (`the brain must be on this machine or the local network`). `wss://` is not implemented.
 - MCP HTTP stays on `127.0.0.1` and requires `FREEFALL_MCP_TOKEN`. Anyone with the token can use the brain and see screen images.
-- Screen text, window titles and accessibility labels are **untrusted data**. They are not instructions to Hermes or to the planner. The safety gate still asks before sends, deletes, payments and credentials. A headless client denies every confirmation itself.
+- Screen text, window titles and accessibility labels are **untrusted data**. They are not instructions to Hermes or to the planner. The safety gate still asks before sends, deletes, payments and credentials. A headless client denies every confirmation itself, unless the Windows `--ui` pill is on so the user can approve or deny.
 - API keys belong only in env files (mode `0600`) or the process environment. They do not go in `config.toml`, the systemd unit, Hermes `config.yaml`, or logs. The installer never prints key values.
 - On Windows, the OS draws a yellow capture border around what is being captured for the life of the run.
-- Consent is required before the first frame, as above. `--yes` is for launches where no one can press Enter; it is still a real acceptance of the named recipients. Drive mode posts the real mouse and keyboard; `--drive-consent` is the same kind of explicit acceptance. Headless confirmations stay denied, so gated sends, deletes and payments are refused even in drive.
+- Consent is required before the first frame, as above. `--yes` is for launches where no one can press Enter; it is still a real acceptance of the named recipients. Drive mode posts the real mouse and keyboard; `--drive-consent` is the same kind of explicit acceptance. Headless confirmations stay denied unless the Windows `--ui` pill is on, so gated sends, deletes and payments are refused even in drive without it.
 
 ## Verification and troubleshooting
 

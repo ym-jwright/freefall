@@ -3,13 +3,14 @@
 //! ```text
 //! freefall-windows --fake [--brain ws://127.0.0.1:8765/v1/session] [--text "..."]
 //!                  [--listen] [--mode dry-run|background|guide|drive] [--private NAME]
-//!                  [--seconds N] [--yes] [--drive-consent]
+//!                  [--seconds N] [--yes] [--drive-consent] [--ui]
 //! ```
 //!
 //! Dry-run is the default. `--fake` uses the fake backends (fixture frame,
 //! scripted accessibility tree, input recorder): nothing on this machine is
 //! captured or touched. Without `--fake` the OS backends are used once they
-//! exist. A headless client denies every confirmation. `--listen` stays
+//! exist. A headless client denies every confirmation. `--ui` on the real
+//! Windows client shows a pill that can approve them. `--listen` stays
 //! connected and keeps sending frames, without submitting a task, so MCP
 //! can attach to the idle session. Drive mode posts the real mouse and
 //! keyboard and is refused unless the user also passes `--drive-consent`.
@@ -23,8 +24,10 @@ use crate::fakes;
 use crate::owner;
 use crate::privacy::{CaptureScope, TargetBinding, private_display};
 use crate::protocol::{BrainEvent, DEFAULT_BRAIN_URL, Mode};
+use crate::safety::ConfirmPolicy;
 use crate::session::{ANOTHER_FREEFALL, Client, ClientConfig, UserMonitor};
 use crate::transport::{Transport, WsTransport};
+use crate::ui::{UiAction, UiBridge, UiConfirm, UiState};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Args {
@@ -44,6 +47,8 @@ pub struct Args {
     pub yes: bool,
     /// Accept that drive mode posts the real mouse pointer and keyboard.
     pub drive_consent: bool,
+    /// Show the Windows pill (real Windows client only).
+    pub ui: bool,
 }
 
 pub fn parse_args(args: &[String]) -> Result<Args, String> {
@@ -58,6 +63,7 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
         listen: false,
         yes: false,
         drive_consent: false,
+        ui: false,
     };
     let mut it = args.iter();
     while let Some(flag) = it.next() {
@@ -75,6 +81,7 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
             "--listen" => a.listen = true,
             "--yes" => a.yes = true,
             "--drive-consent" => a.drive_consent = true,
+            "--ui" => a.ui = true,
             "--help" | "-h" => return Err(USAGE.into()),
             other => return Err(format!("unknown argument {other}\n{USAGE}")),
         }
@@ -103,10 +110,13 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
     if a.listen && a.text.is_some() {
         return Err("--text cannot be used with --listen".into());
     }
+    if a.ui && (a.fake || cfg!(not(windows))) {
+        return Err("--ui is only for the real Windows client".into());
+    }
     Ok(a)
 }
 
-pub const USAGE: &str = "usage: --fake [--brain URL] [--text TEXT] [--listen] [--mode dry-run|background|guide|drive] [--private NAME] [--seconds N] [--yes] [--drive-consent]";
+pub const USAGE: &str = "usage: --fake [--brain URL] [--text TEXT] [--listen] [--mode dry-run|background|guide|drive] [--private NAME] [--seconds N] [--yes] [--drive-consent] [--ui]";
 
 /// Time limit of a `--listen` run: none unless `--seconds` was given (the
 /// 30 s default of a `--text` run does not apply).
@@ -126,7 +136,7 @@ const REFUSED_REQUEST: [&str; 2] = ["missing_key", "dry_run_only"];
 /// What a run without `--text` or `--listen` prints: it captured nothing.
 pub const NO_SCREEN_SENT: &str = "connected, no screen sent (no --text: connection check only)";
 /// Printed once `--listen` has connected and sent the first frame.
-pub const LISTENING: &str = "listening: connected; press Esc twice to stop";
+pub const LISTENING: &str = "listening: connected; press Esc twice to take control";
 /// Printed for a brain this launch did not start: it holds no token we
 /// gave it, so it cannot prove what it is.
 pub const NOT_VERIFIED: &str = "brain not verified: this launch did not start the brain";
@@ -199,6 +209,8 @@ pub struct RunHooks {
     /// the bundled brain). None: the token a launcher put in the environment
     /// for this brain URL, if any (`owner::from_env`).
     pub owner_token: Option<String>,
+    /// The pill (or a fake). None: no UI, confirmations follow `ClientConfig`.
+    pub ui: Option<Box<dyn UiBridge>>,
 }
 
 impl RunHooks {
@@ -210,6 +222,7 @@ impl RunHooks {
             user_events: Box::new(Vec::new),
             consent: None,
             owner_token: None,
+            ui: None,
         }
     }
 }
@@ -252,6 +265,10 @@ pub fn run_with_output(
     let verified = cfg.owner_token.is_some();
     cfg.mode = a.mode;
     cfg.drive_consent = a.mode == Mode::Drive && a.drive_consent;
+    // The pill asks; a headless client (and the 313715f Approve test helper) stay as they were.
+    if a.ui || hooks.ui.is_some() {
+        cfg.confirm = ConfirmPolicy::Ask;
+    }
     if let Some(name) = &a.private {
         // Select once. Capture still checks the bound instance on every frame.
         let display = if cfg.platform.as_deref() == Some("windows") {
@@ -311,10 +328,25 @@ pub fn run_with_output(
         // Idle MCP control needs a connected session that keeps sending
         // frames. Never submit a task in listen mode.
         output(LISTENING.into());
-        wait_while_listening(&mut c, listen_budget(a), a.seconds, || start.elapsed(), &mut output)
+        wait_while_listening(
+            &mut c,
+            listen_budget(a),
+            a.seconds,
+            || start.elapsed(),
+            &mut output,
+            hooks.ui.as_deref(),
+            a.ui,
+        )
     } else {
         c.send_text(a.text.as_deref().expect("--text run"))?;
-        wait_for_task(&mut c, Duration::from_secs(a.seconds), || start.elapsed())
+        wait_for_task(
+            &mut c,
+            Duration::from_secs(a.seconds),
+            || start.elapsed(),
+            &mut output,
+            hooks.ui.as_deref(),
+            a.ui,
+        )
     };
     // Exit: let go of anything the agent still holds (the Drop does it too,
     // for error paths; this one reports what was released).
@@ -378,6 +410,9 @@ fn wait_for_task<T: Transport>(
     c: &mut Client<T>,
     budget: Duration,
     mut elapsed: impl FnMut() -> Duration,
+    output: &mut impl FnMut(String),
+    ui: Option<&dyn UiBridge>,
+    ui_flag: bool,
 ) -> Result<(), String> {
     let mut last_frame = Duration::ZERO;
     loop {
@@ -385,11 +420,17 @@ fn wait_for_task<T: Transport>(
         if remaining.is_zero() {
             break;
         }
+        let was_control = c.in_control();
         c.poll_user()?;
+        if c.in_control() && !was_control {
+            output("you have control".into());
+        }
+        tick_ui(c, ui, output)?;
         if c.stopped() {
             return Ok(());
         }
-        let event = c.pump(remaining.min(Duration::from_millis(100)))?;
+        let event = c.pump(pump_timeout(c, remaining, ui.is_some() || ui_flag))?;
+        tick_ui(c, ui, output)?;
         if c.stopped() {
             return Ok(()); // Esc twice while a batch ran
         }
@@ -458,6 +499,8 @@ fn wait_while_listening<T: Transport>(
     seconds: u64,
     mut elapsed: impl FnMut() -> Duration,
     output: &mut impl FnMut(String),
+    ui: Option<&dyn UiBridge>,
+    ui_flag: bool,
 ) -> Result<(), String> {
     let mut last_frame = Duration::ZERO;
     let mut printed = Printed {
@@ -473,15 +516,21 @@ fn wait_while_listening<T: Transport>(
             output(format!("listening: --seconds {seconds} elapsed"));
             return Ok(());
         }
+        let was_control = c.in_control();
         c.poll_user()?;
+        if c.in_control() && !was_control {
+            output("you have control".into());
+        }
+        tick_ui(c, ui, output)?;
         if c.stopped() {
             print_arrived(c, &mut printed, output);
             return Ok(());
         }
-        let timeout = match budget {
-            Some(budget) => budget.saturating_sub(elapsed()).min(Duration::from_millis(100)),
+        let remaining = match budget {
+            Some(budget) => budget.saturating_sub(elapsed()),
             None => Duration::from_millis(100),
         };
+        let timeout = pump_timeout(c, remaining, ui.is_some() || ui_flag);
         if timeout.is_zero() {
             print_arrived(c, &mut printed, output);
             output(format!("listening: --seconds {seconds} elapsed"));
@@ -496,6 +545,7 @@ fn wait_while_listening<T: Transport>(
             }
             Err(e) => return Err(e),
         }
+        tick_ui(c, ui, output)?;
         if c.stopped() {
             print_arrived(c, &mut printed, output);
             return Ok(()); // Esc twice while a batch ran
@@ -513,6 +563,75 @@ fn wait_while_listening<T: Transport>(
             last_frame = elapsed();
         }
     }
+}
+
+/// Keep the pump short while the pill is up or a confirmation is waiting so
+/// clicks and the countdown are felt quickly.
+fn pump_timeout<T: Transport>(c: &Client<T>, remaining: Duration, ui_on: bool) -> Duration {
+    let cap = if ui_on || c.pending_confirm().is_some() || c.in_control() {
+        Duration::from_millis(100)
+    } else {
+        Duration::from_millis(100)
+    };
+    remaining.min(cap)
+}
+
+fn ui_state<T: Transport>(c: &Client<T>) -> UiState {
+    let confirm = c.pending_confirm().map(|p| UiConfirm {
+        summary: p.summary.clone(),
+        seconds_left: p.seconds_left(),
+    });
+    let status = if confirm.is_some() {
+        "Waiting for approval".into()
+    } else if c.in_control() {
+        "You have control".into()
+    } else {
+        match c.label() {
+            Some("Working") => "Working".into(),
+            Some(other) if !other.is_empty() => other.to_string(),
+            _ => "Listening".into(),
+        }
+    };
+    UiState {
+        status,
+        in_control: c.in_control(),
+        confirm,
+    }
+}
+
+fn tick_ui<T: Transport>(
+    c: &mut Client<T>,
+    ui: Option<&dyn UiBridge>,
+    output: &mut impl FnMut(String),
+) -> Result<(), String> {
+    c.expire_confirm()?;
+    let Some(ui) = ui else {
+        return Ok(());
+    };
+    ui.show(&ui_state(c));
+    for action in ui.actions() {
+        match action {
+            UiAction::TakeControl => {
+                let was = c.in_control();
+                c.take_control()?;
+                if !was {
+                    output("you have control".into());
+                }
+            }
+            UiAction::GiveBack => {
+                c.give_back_control()?;
+                output("control given back".into());
+            }
+            UiAction::Disconnect => {
+                c.disconnect()?;
+                output("disconnected from the pill".into());
+            }
+            UiAction::Approve => c.resolve_confirm(true)?,
+            UiAction::Deny => c.resolve_confirm(false)?,
+        }
+    }
+    ui.show(&ui_state(c));
+    Ok(())
 }
 
 #[cfg(test)]
@@ -819,6 +938,22 @@ mod tests {
     }
 
     #[test]
+    fn ui_is_only_for_the_real_windows_client() {
+        assert!(!parse_args(&s(&[])).unwrap().ui);
+        let err = parse_args(&s(&["--ui", "--fake"])).unwrap_err();
+        assert_eq!(err, "--ui is only for the real Windows client");
+        #[cfg(not(windows))]
+        {
+            let err = parse_args(&s(&["--ui"])).unwrap_err();
+            assert_eq!(err, "--ui is only for the real Windows client");
+        }
+        #[cfg(windows)]
+        {
+            assert!(parse_args(&s(&["--ui"])).unwrap().ui);
+        }
+    }
+
+    #[test]
     fn a_refused_request_ends_at_once_with_the_brains_words() {
         use crate::protocol::{encode, ev};
         use crate::transport::mem_pair;
@@ -855,7 +990,14 @@ mod tests {
             // loop waits out the whole budget and says "timed out".
             let budget = Duration::from_secs(30);
             let mut clock = [0, 0, 0, 0].into_iter().map(Duration::from_secs);
-            let outcome = wait_for_task(&mut c, budget, || clock.next().unwrap_or(budget));
+            let outcome = wait_for_task(
+                &mut c,
+                budget,
+                || clock.next().unwrap_or(budget),
+                &mut |_| {},
+                None,
+                false,
+            );
             assert_eq!(outcome, Err(message.to_string()), "{client} {code}");
         }
     }
@@ -891,7 +1033,14 @@ mod tests {
             // The first read reaches the one-second refresh boundary.
             let budget = Duration::from_secs(seconds);
             let mut clock = [0, 1, 1, 1].into_iter().map(Duration::from_secs);
-            let outcome = wait_for_task(&mut c, budget, || clock.next().unwrap_or(budget));
+            let outcome = wait_for_task(
+                &mut c,
+                budget,
+                || clock.next().unwrap_or(budget),
+                &mut |_| {},
+                None,
+                false,
+            );
             assert_eq!(outcome, expected);
             assert_eq!(*h.grabs.borrow(), frames);
             assert_eq!(h.ax_reads.borrow().len(), frames as usize);
@@ -938,6 +1087,7 @@ mod tests {
         assert!(full_listen.listen && full_listen.drive_consent && full_listen.private.is_none());
         assert!(USAGE.contains("--mode dry-run|background|guide|drive"));
         assert!(USAGE.contains("--drive-consent"));
+        assert!(USAGE.contains("--ui"));
         assert!(
             parse_args(&s(&["--mode", "background"]))
                 .unwrap_err()
@@ -1095,7 +1245,16 @@ mod tests {
             .into_iter()
             .chain(std::iter::repeat(Duration::from_secs(31)));
         let mut out = Vec::new();
-        wait_while_listening(&mut c, None, 30, || clock.next().unwrap(), &mut |l| out.push(l)).unwrap();
+        wait_while_listening(
+            &mut c,
+            None,
+            30,
+            || clock.next().unwrap(),
+            &mut |l| out.push(l),
+            None,
+            false,
+        )
+        .unwrap();
         closer.join().unwrap();
         assert!(*h.grabs.borrow() >= 1);
         assert!(out.iter().any(|l| l.starts_with("listening: brain closed")), "{out:?}");
@@ -1129,6 +1288,8 @@ mod tests {
             1,
             || clock.next().unwrap_or(Duration::from_secs(1)),
             &mut |l| out.push(l),
+            None,
+            false,
         )
         .unwrap();
         assert!(out.iter().any(|l| l == "listening: --seconds 1 elapsed"), "{out:?}");
@@ -1163,6 +1324,8 @@ mod tests {
             2,
             || clock.next().unwrap_or(Duration::from_secs(2)),
             &mut |_| {},
+            None,
+            false,
         )
         .unwrap();
         assert!(*h.grabs.borrow() >= 2, "idle listen must keep sending frames");
@@ -1250,7 +1413,16 @@ mod tests {
         });
         let mut clock = std::iter::repeat(Duration::ZERO);
         let mut out = Vec::new();
-        wait_while_listening(&mut c, None, 30, || clock.next().unwrap(), &mut |l| out.push(l)).unwrap();
+        wait_while_listening(
+            &mut c,
+            None,
+            30,
+            || clock.next().unwrap(),
+            &mut |l| out.push(l),
+            None,
+            false,
+        )
+        .unwrap();
         let kinds = sender.join().unwrap();
         assert!(kinds.iter().any(|k| k == ev::COMMAND_RESULTS), "{kinds:?} {out:?}");
         assert!(kinds.iter().any(|k| k == ev::AX_RESULT), "{kinds:?}");
@@ -1291,11 +1463,16 @@ mod tests {
         let mut polls = 0;
         c.set_user_monitor(Box::new(move || {
             polls += 1;
-            if polls == 1 { vec![esc(0.0), esc(0.2)] } else { vec![] }
+            match polls {
+                1 => vec![esc(0.0), esc(0.2)],
+                2 => vec![esc(0.5), esc(0.7)],
+                _ => vec![],
+            }
         }));
         let mut out = Vec::new();
-        wait_while_listening(&mut c, None, 30, || Duration::ZERO, &mut |l| out.push(l)).unwrap();
+        wait_while_listening(&mut c, None, 30, || Duration::ZERO, &mut |l| out.push(l), None, false).unwrap();
         assert!(c.stopped());
+        assert!(c.in_control() == false);
     }
 
     /// A WebSocket brain that records `session.create` and then stays quiet.
@@ -1382,5 +1559,119 @@ mod tests {
         assert!(!c.results[0].ok);
         assert_eq!(c.results[0].error.as_deref(), Some("bad_command: drive needs consent"));
         assert!(h.posted.borrow().is_empty(), "no input was posted");
+    }
+
+    #[test]
+    fn a_fake_pill_takes_control_and_approves() {
+        use crate::protocol::{encode, ev};
+        use crate::transport::{Incoming, mem_pair};
+        use crate::ui::{UiAction, UiBridge, UiState};
+        use serde_json::json;
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        struct FakeUi {
+            shows: Rc<RefCell<Vec<UiState>>>,
+            approved: Rc<RefCell<bool>>,
+            took: Rc<RefCell<bool>>,
+        }
+        impl UiBridge for FakeUi {
+            fn show(&self, state: &UiState) {
+                self.shows.borrow_mut().push(state.clone());
+            }
+            fn actions(&self) -> Vec<UiAction> {
+                let pending = self.shows.borrow().last().is_some_and(|s| s.confirm.is_some());
+                if pending && !*self.approved.borrow() {
+                    *self.approved.borrow_mut() = true;
+                    return vec![UiAction::Approve];
+                }
+                if *self.approved.borrow() && !*self.took.borrow() {
+                    *self.took.borrow_mut() = true;
+                    return vec![UiAction::TakeControl];
+                }
+                vec![]
+            }
+        }
+
+        let (transport, mut brain) = mem_pair();
+        let mut cfg = ClientConfig::new("test");
+        cfg.confirm = ConfirmPolicy::Ask;
+        let mut c = Client::new(cfg, transport, fakes::backends(None).0);
+        brain
+            .send_text(encode(
+                ev::SESSION_CREATED,
+                Some("s_1"),
+                0.0,
+                1,
+                &json!({"session": "s_1", "brain": "test"}),
+            ))
+            .unwrap();
+        c.start(Duration::from_secs(1)).unwrap();
+        c.capture_once().unwrap();
+        while let Ok(Some(_)) = brain.recv(Duration::from_millis(20)) {}
+        brain
+            .send_text(encode(
+                ev::CONFIRM_REQUEST,
+                Some("s_1"),
+                1.0,
+                2,
+                &json!({"confirm_id": "k_1", "summary": "send it", "countdown_s": 60.0}),
+            ))
+            .unwrap();
+
+        let sender = std::thread::spawn(move || {
+            let mut approved = None;
+            let mut saw_nack = false;
+            let deadline = std::time::Instant::now() + Duration::from_secs(3);
+            while std::time::Instant::now() < deadline {
+                match brain.recv(Duration::from_millis(50)) {
+                    Ok(Some(Incoming::Text(t))) => {
+                        let v: serde_json::Value = serde_json::from_str(&t).unwrap();
+                        if v["type"] == ev::CONFIRM_REPLY {
+                            approved = v["data"]["approved"].as_bool();
+                        }
+                        if v["type"] == ev::INPUT_NACK {
+                            saw_nack = true;
+                        }
+                        if approved.is_some() && saw_nack {
+                            break;
+                        }
+                    }
+                    Ok(Some(_)) | Ok(None) => {}
+                    Err(_) => break,
+                }
+            }
+            drop(brain);
+            (saw_nack, approved)
+        });
+
+        let shows = Rc::new(RefCell::new(Vec::new()));
+        let ui = FakeUi {
+            shows: shows.clone(),
+            approved: Rc::new(RefCell::new(false)),
+            took: Rc::new(RefCell::new(false)),
+        };
+        let mut clock = std::iter::repeat(Duration::ZERO);
+        let mut out = Vec::new();
+        wait_while_listening(
+            &mut c,
+            None,
+            30,
+            || clock.next().unwrap(),
+            &mut |l| out.push(l),
+            Some(&ui),
+            true,
+        )
+        .unwrap();
+        let (saw_nack, approved) = sender.join().unwrap();
+        assert_eq!(approved, Some(true), "{out:?}");
+        assert!(saw_nack, "TakeControl NACKs: {out:?}");
+        assert!(c.in_control());
+        assert!(out.iter().any(|l| l == "you have control"), "{out:?}");
+        assert!(
+            shows.borrow().iter().any(|s| s.confirm.is_some()),
+            "{:?}",
+            shows.borrow()
+        );
     }
 }

@@ -163,6 +163,7 @@ pub fn run_real(a: &Args, output: impl FnMut(String)) -> Result<(), String> {
         // What is shared, printed once the user said yes.
         consent: Some(Gate::terminal(a.yes).sharing(disclosure(a))),
         owner_token: None,
+        ui: None,
     };
     runner::run_with_output(CLIENT_NAME, a, real.backends, hooks, output)
 }
@@ -482,7 +483,7 @@ mod tests {
         let mut poll = user_monitor(m);
         tx.send(monitor::Signal::Stop).unwrap();
         let events = poll();
-        assert_eq!(events.len(), 2, "a stop reaches the session as Esc twice");
+        assert_eq!(events.len(), 4, "a stop reaches the session as two Esc-twice pairs");
         assert!(poll().is_empty());
         #[cfg(not(target_os = "linux"))]
         assert!(real_backends(Mode::DryRun, None).err().unwrap().contains("Linux only"));

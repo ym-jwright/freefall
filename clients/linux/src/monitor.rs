@@ -104,16 +104,16 @@ pub fn bind_error(err: String, app_id: &str, registered: &Result<(), String>) ->
     }
 }
 
-/// Two Escape presses at the same instant: the core arbiter's "Esc twice",
-/// which stops everything. How a stop reaches the session through
-/// `RunHooks.user_events`.
-pub fn stop_events(t: f64) -> [UserEvent; 2] {
-    let esc = UserEvent {
+/// Two Esc-twice pairs: the core takes control, then disconnects, so a stop
+/// shortcut or a dead monitor still ends the session. How a stop reaches the
+/// session through `RunHooks.user_events`.
+pub fn stop_events(t: f64) -> [UserEvent; 4] {
+    let esc = |dt| UserEvent {
         kind: UserEventKind::KeyDown { escape: true },
         tag: 0,
-        t,
+        t: t + dt,
     };
-    [esc, esc]
+    [esc(0.0), esc(0.0), esc(0.02), esc(0.02)]
 }
 
 /// The session's end of the monitor thread. A thread that dies (lost X
@@ -231,7 +231,15 @@ mod tests {
     }
 
     fn kills(events: &[UserEvent], arbiter: &mut InputArbiter) -> bool {
-        events.iter().any(|e| arbiter.observe(*e, true) == Decision::KillAll)
+        let mut killed = false;
+        for e in events {
+            match arbiter.observe(*e, true) {
+                Decision::TakeControl => arbiter.set_in_control(true),
+                Decision::KillAll => killed = true,
+                _ => {}
+            }
+        }
+        killed
     }
 
     #[test]

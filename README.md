@@ -401,10 +401,10 @@ freefall-windows --listen --mode background --private EXE --brain ws://HOST:8765
 freefall-linux   --listen --mode background --private APP --brain ws://HOST:8765/v1/session --yes
 ```
 
-The headless clients default to dry-run. Background needs `--private`. Drive (real pointer and keyboard, whole screen unless `--private APP` is given) needs `--drive-consent`, an explicit acceptance like `--yes`. Esc twice stops and releases anything held. A headless client denies every confirmation, so gated sends, deletes and payments are refused.
+The headless clients default to dry-run. Background needs `--private`. Drive (real pointer and keyboard, whole screen unless `--private APP` is given) needs `--drive-consent`, an explicit acceptance like `--yes`. Esc twice takes control (the session stays connected, capture pauses, commands are refused); Esc twice again disconnects. A headless client denies every confirmation unless the Windows `--ui` pill is on, so gated sends, deletes and payments are refused without it.
 
 ```text
-freefall-windows --listen --mode drive --drive-consent --yes --brain ws://HOST:8765/v1/session
+freefall-windows --brain ws://HOST:8765/v1/session --mode drive --drive-consent --listen --yes --ui
 ```
 
 ## Use any model

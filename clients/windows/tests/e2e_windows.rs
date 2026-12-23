@@ -366,7 +366,7 @@ fn the_hooks_see_the_users_escape_twice_and_ignore_the_agents() {
     esc(0);
     std::thread::sleep(Duration::from_millis(200));
     let decisions: Vec<Decision> = monitor.drain().into_iter().map(|e| a.observe(e, true)).collect();
-    assert!(decisions.contains(&Decision::KillAll), "{decisions:?}");
+    assert!(decisions.contains(&Decision::TakeControl), "{decisions:?}");
 }
 
 /// Drive mode is not reachable from the binary yet (runner.rs refuses it);

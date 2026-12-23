@@ -9,13 +9,14 @@ implemented. The default URL is still `ws://127.0.0.1:8765/v1/session`.
 ```
 freefall-windows [--brain ws://127.0.0.1:8765/v1/session] [--text "..."] [--listen]
                  [--mode dry-run|background|guide|drive] [--private APP] [--seconds N]
-                 [--yes] [--drive-consent]
+                 [--yes] [--drive-consent] [--ui]
 freefall-windows --fake ...      # fake backends, any OS: nothing captured or touched
 ```
 
 `--listen` connects, sends the first frame, and stays connected without
 submitting a task: frames go out about every second so `freefall mcp` can
-observe and act on this session. Esc twice stops it. `--seconds N` ends it
+observe and act on this session. Esc twice takes control (the session stays
+connected); Esc twice again disconnects. `--seconds N` ends it
 after N seconds; without `--seconds` there is no time limit. `--text` with
 `--listen` is refused.
 
@@ -34,7 +35,15 @@ ApplicationFrameHost, which draws every Store app's frame:
 matches, the error lists the visible windows it considered (title, executable
 file name, and why each did not count); titles can name your files, so edit
 them before sharing that list.
-Esc twice stops everything.
+Esc twice takes control: the session stays connected, capture pauses, and
+commands are refused. Esc twice again disconnects. `--ui` shows a small
+always-on-top pill (Windows only, not shared in frames) with the state,
+Give control back, Disconnect, and Approve / Deny for safety confirmations.
+Without `--ui` the headless client answers every confirmation with deny.
+
+```
+freefall-windows --brain ws://HOST:8765/v1/session --mode drive --drive-consent --listen --yes --ui
+```
 
 Command results and replies go to stdout. The exit status is 0 when the task
 is done, when you stopped it with Esc twice, when `--listen` ended (Esc
@@ -69,7 +78,8 @@ $env:CARGO_TARGET_DIR = "C:\ft"
 | Held keys and buttons | what the agent holds (`hold control`, `hold mouse`) is tracked and let go of on Esc twice, takeover, `release all`, a `SendInput` that Windows cuts short (including a character left half typed) and exit; `computer.input.nack` lists what was released | core `plan::Held`, `Input::release_all`; `keys.rs` |
 | Esc twice, takeover | `WH_KEYBOARD_LL` and `WH_MOUSE_LL` on their own thread, never swallowing input; the session polls them between brain messages and before every command; if the hook loop fails (`GetMessageW` returns -1) the session stops as if Esc was pressed twice | `hooks.rs`, core `safety.rs`, `session.rs` (`poll_user`) |
 
-Esc twice stops the session in every mode. Takeover (user input interrupting
+Esc twice takes control in every mode; Esc twice again disconnects.
+Takeover (user input interrupting
 the agent) applies while commands run or the agent holds a key or button,
 and not in background or guide mode, as in the macOS app: the rest of the
 batch never runs and held keys are let go.
@@ -83,8 +93,9 @@ Drive mode posts the real mouse pointer and keyboard on this desktop. The
 headless binary allows `--mode drive` only with `--drive-consent`, which is
 an explicit acceptance of that, the same kind of flag as `--yes`. Full
 screen is the default scope; `--private APP` limits drive to one app. Esc
-twice stops everything and releases anything held. Headless confirmations
-are still denied, so gated sends, deletes and payments are refused. The
+twice takes control and releases anything held; Esc twice again disconnects.
+Headless confirmations are denied unless `--ui` is on, so gated sends,
+deletes and payments are refused without the pill. The
 drive fixes above are tested with fakes on any OS and, on the Windows
 runner, by `tests/e2e_windows.rs`; they have not yet been verified on a real
 Windows desktop (the NOTE in `clients/core/src/runner.rs`), so test drive
